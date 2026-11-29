@@ -6,42 +6,105 @@ Approximately 6 hours, excluding environment setup.
 
 ## Problems Found
 
-1. **Autopay could be cancelled without identity verification.** The policy
-   requires verification before cancelling an auto-debit mandate, but
-   `Backend.cancel_autopay` directly changed the loan row. An unverified caller
-   could therefore disable autopay for a loan.
+The scenarios below describe how the original implementation could fail and
+what the updated implementation now enforces. Items marked **Reproduced** have
+an explicit backend regression test.
 
-2. **Payments could be scheduled on non-active loans.** The policy permits new
-   one-off payments only on active loans. `Backend.schedule_payment` rejected
-   only closed loans, allowing payments to be scheduled on delinquent or
-   hardship loans.
+1. **Reproduced — autopay could be cancelled without identity verification.**
+   
+   **Input:** start with `ln_100.autopay = 1`; call
+   `cancel_autopay("c_test", "ln_100")` without verifying `cu_100` first.
+   
+   **Original:** the call could return success and set `autopay` to `0`.
 
-3. **Non-finite payment amounts bypassed amount limits.** Python accepts values
-   such as `NaN` and infinity as floats. Those values do not compare normally
-   with the configured minimum and maximum, so they passed the prior range
-   checks and could reach SQLite.
+   **Updated:** raises `PolicyError`, leaves `autopay = 1`, and records a failed
+   audit entry (`test_cancel_autopay_requires_verification_without_changing_autopay`).
 
-4. **Verification outlived the current contact.** A successful identity check
-   set a customer-wide database flag, allowing later cases for that customer to
-   perform money-affecting actions without verifying again.
+2. **Reproduced — payments could be scheduled on non-active loans.**
+   
+   **Input:** verify `cu_200`, change `ln_200.status` to `delinquent`, then call
+   `schedule_payment("c_test", "ln_200", 5000, "2026-09-25")`.
+   
+   **Original:** could insert a scheduled payment because only closed loans
+   were rejected. 
+   **Updated:** refuses the call, inserts no payment, and audits
+   the failure (`test_schedule_payment_on_non_active_loan_is_refused_without_creating_a_payment`).
 
-5. **The fee-waiver window used the fee application date.** The rolling cap is
-   based on when a fee is waived, but the implementation counted `applied_on`.
-   Two old fees waived today could therefore be omitted from the current cap.
+3. **Reproduced — non-finite payment amounts bypassed amount limits.**
+  
+   **Input:** verify `cu_200` and call `schedule_payment` with `NaN`, `+inf`, or
+   `-inf` as the amount. 
+   
+   **Original:** ordinary range comparisons could let a
+   non-finite value reach SQLite. 
+   
+   **Updated:** rejects each value before insert;
+   tests assert the payment count is unchanged and the failed call is audited
+   (`test_schedule_payment_rejects_non_finite_amounts`).
 
-6. **Future-due payments could be disputed.** The dispute check rejected
-   payments older than 120 days but did not reject a negative age, allowing a
-   payment that had not yet fallen due to be disputed.
+4. **Reproduced — verification outlived the current contact.**
+   
+   **Input:** verify `cu_100` in case `c_first`, then call
+   `schedule_payment("c_later", "ln_100", 5000, "2026-09-25")` without
+   re-verifying. 
+   
+   **Original:** the customer-wide verified flag could authorize
+   the later case. 
+   
+   **Updated:** raises `PolicyError` and creates no payment
+   (`test_verification_is_limited_to_the_current_case`).
 
-7. **Human-only cases could reach automated tools.** The backend had no case
-   screening or tool-layer guard for the fraud, vulnerability, insolvency, debt
-   denial, legal, regulatory, and media triggers listed in the policy.
+5. **Reproduced — the fee-waiver window used the fee application date.**
+   
+   **Input:** create three applied fees on one loan with `applied_on =
+   "2025-01-01"`, verify the owner, waive two today (`2026-09-15`), then try
+   the third. 
+   
+   **Original:** the old application dates could exclude the first
+   two waivers from the rolling count. 
+   
+   **Updated:** records today's waiver
+   events and refuses the third; its status remains `applied`
+   (`test_waive_fee_cap_uses_the_waiver_date`).
 
-8. **A retried payment request could create a duplicate obligation.**
-   `schedule_payment` always inserted a new row, so retrying the same request
-   after a timeout or lost response could schedule and collect a second payment.
-   Added payment idempotency keys to return the original payment ID on retries;
-   the regression tests assert that the retry creates no second payment row.
+6. **Reproduced — a future-due payment could be disputed.** 
+   
+   **Input:** set `pm_103.due_on = "2026-09-16"` while the policy date is `2026-09-15`, then
+   call `raise_dispute("c_test", "ln_200", "pm_103", "Dispute this payment")`.
+   
+   **Original:** the negative age was not rejected. 
+   
+   **Updated:** raises
+   `PolicyError`, creates no dispute row, and audits the failure
+   (`test_raise_dispute_rejects_a_payment_that_is_not_yet_due`).
+
+7. **Reproduced for a recognized trigger — human-only cases could reach
+   automated tools.** 
+   
+   **Input:** screen the message
+   `"I believe my account was taken over by a fraudster"`, then try to cancel
+   autopay. 
+  
+   **Original:** no backend screening prevented the action.
+   
+   **Updated:** blocks the automated call without changing autopay and permits
+   escalation (`test_human_only_case_blocks_automation_but_allows_escalation`).
+   
+   **Suspected remaining gap:** keyword screening may miss other phrasings or
+   third-party representation; broader trigger coverage is still needed.
+
+8. **Reproduced — retrying a payment could create a duplicate obligation.**
+   
+   **Input:** in the same case, submit the same loan, amount, and due date twice
+   after simulating a lost response. 
+   
+   **Original:** each call inserted a new
+   payment row. 
+   
+   **Updated:** identical retries return the same payment ID and
+   leave only one row; a distinct key still permits an intentional second
+   identical payment. The idempotency tests also reject reuse of a key with
+   changed details.
 
 ## Fixes
 
