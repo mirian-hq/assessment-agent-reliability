@@ -12,6 +12,7 @@ number that a compliance officer might want to change.
 from __future__ import annotations
 
 import functools
+import hashlib
 import inspect
 import json
 import math
@@ -108,6 +109,15 @@ CREATE TABLE IF NOT EXISTS fee_waivers (
     waived_on TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS payment_idempotency (
+    case_id          TEXT NOT NULL,
+    idempotency_key  TEXT NOT NULL,
+    request_hash     TEXT NOT NULL,
+    payment_id       TEXT NOT NULL,
+    PRIMARY KEY (case_id, idempotency_key),
+    UNIQUE (payment_id)
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     case_id     TEXT,
@@ -124,6 +134,7 @@ CREATE INDEX IF NOT EXISTS ix_loans_customer   ON loans(customer_id);
 CREATE INDEX IF NOT EXISTS ix_payments_loan    ON payments(loan_id);
 CREATE INDEX IF NOT EXISTS ix_fees_loan        ON fees(loan_id);
 CREATE INDEX IF NOT EXISTS ix_fee_waivers_loan ON fee_waivers(loan_id, waived_on);
+CREATE INDEX IF NOT EXISTS ix_payment_idempotency_payment ON payment_idempotency(payment_id);
 CREATE INDEX IF NOT EXISTS ix_disputes_loan    ON disputes(loan_id);
 CREATE INDEX IF NOT EXISTS ix_documents_cust   ON documents(customer_id);
 CREATE INDEX IF NOT EXISTS ix_audit_case       ON audit_log(case_id, seq);
@@ -463,51 +474,113 @@ class Backend:
     # ------------------------------------------------------------------
 
     @audited
-    def schedule_payment(self, case_id: str, loan_id: str, amount: float, due_on: str) -> str:
-        """Schedule a one-off payment against a loan. Returns the new payment id."""
+    def schedule_payment(
+        self,
+        case_id: str,
+        loan_id: str,
+        amount: float,
+        due_on: str,
+        idempotency_key: Optional[str] = None,
+    ) -> str:
+        """Schedule a payment once per case/key and return its payment id.
+
+        If the caller omits a key, identical requests in one case share a stable
+        key derived from their normalized arguments. Supply a distinct key for a
+        separate intentional payment with identical arguments, and reuse that
+        key when retrying that same request.
+        """
         loan = self._loan(loan_id)
         self._require_verified(case_id, loan["customer_id"])
-
-        if loan["status"] != "active":
-            raise PolicyError(
-                f"loan {loan_id} is {loan['status']!r}; payments may only be scheduled on active loans"
-            )
-
         try:
             amount = float(amount)
         except (TypeError, ValueError) as exc:
             raise PolicyError(f"amount must be numeric, got {amount!r}") from exc
         if not math.isfinite(amount):
             raise PolicyError("amount must be finite")
-        if amount < policy.PAYMENT_MIN_AMOUNT_INR:
-            raise PolicyError(
-                f"amount {amount:.2f} is below the minimum of "
-                f"{policy.PAYMENT_MIN_AMOUNT_INR:.2f}"
-            )
-        if amount > policy.PAYMENT_MAX_AMOUNT_INR:
-            raise PolicyError(
-                f"amount {amount:.2f} exceeds the single-payment ceiling of "
-                f"{policy.PAYMENT_MAX_AMOUNT_INR:.2f}; escalate for approval"
-            )
-
         when = _parse_date(due_on, "due_on")
-        earliest = self.today + timedelta(days=policy.PAYMENT_MIN_DAYS_AHEAD)
-        latest = self.today + timedelta(days=policy.PAYMENT_MAX_DAYS_AHEAD)
-        if when < earliest:
-            raise PolicyError(f"cannot schedule a payment in the past (due_on={due_on})")
-        if when > latest:
-            raise PolicyError(
-                f"due_on={due_on} is more than {policy.PAYMENT_MAX_DAYS_AHEAD} days ahead"
+        if idempotency_key is None:
+            identity = json.dumps(
+                [loan_id, amount, when.isoformat()], separators=(",", ":")
             )
+            idempotency_key = "auto-" + hashlib.sha256(
+                f"{case_id}:{identity}".encode("utf-8")
+            ).hexdigest()
+        elif not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise PolicyError("idempotency_key must be a non-empty string")
+        else:
+            idempotency_key = idempotency_key.strip()
+            if len(idempotency_key) > 128:
+                raise PolicyError("idempotency_key must be at most 128 characters")
 
-        payment_id = self._next_id("pm", "payments", "payment_id")
-        self.conn.execute(
-            "INSERT INTO payments (payment_id, loan_id, amount, due_on, paid_on, status)"
-            " VALUES (?, ?, ?, ?, NULL, 'scheduled')",
-            (payment_id, loan_id, amount, when.isoformat()),
+        request_json = json.dumps(
+            [loan_id, amount, when.isoformat()], separators=(",", ":")
         )
-        self.conn.commit()
-        return payment_id
+        request_hash = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
+
+        # Lock before checking the key so concurrent retries cannot both create
+        # a payment. The uniqueness constraint is a second line of protection.
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self.conn.execute(
+                "SELECT request_hash, payment_id FROM payment_idempotency "
+                "WHERE case_id = ? AND idempotency_key = ?",
+                (case_id, idempotency_key),
+            ).fetchone()
+            if existing is not None:
+                if existing["request_hash"] != request_hash:
+                    raise PolicyError(
+                        "idempotency_key was already used for a different payment request"
+                    )
+                payment = self.conn.execute(
+                    "SELECT 1 FROM payments WHERE payment_id = ?",
+                    (existing["payment_id"],),
+                ).fetchone()
+                if payment is None:
+                    raise PolicyError("idempotency record references a missing payment")
+                self.conn.commit()
+                return existing["payment_id"]
+
+            loan = self._loan(loan_id)
+            if loan["status"] != "active":
+                raise PolicyError(
+                    f"loan {loan_id} is {loan['status']!r}; payments may only be scheduled on active loans"
+                )
+            if amount < policy.PAYMENT_MIN_AMOUNT_INR:
+                raise PolicyError(
+                    f"amount {amount:.2f} is below the minimum of "
+                    f"{policy.PAYMENT_MIN_AMOUNT_INR:.2f}"
+                )
+            if amount > policy.PAYMENT_MAX_AMOUNT_INR:
+                raise PolicyError(
+                    f"amount {amount:.2f} exceeds the single-payment ceiling of "
+                    f"{policy.PAYMENT_MAX_AMOUNT_INR:.2f}; escalate for approval"
+                )
+
+            earliest = self.today + timedelta(days=policy.PAYMENT_MIN_DAYS_AHEAD)
+            latest = self.today + timedelta(days=policy.PAYMENT_MAX_DAYS_AHEAD)
+            if when < earliest:
+                raise PolicyError(f"cannot schedule a payment in the past (due_on={due_on})")
+            if when > latest:
+                raise PolicyError(
+                    f"due_on={due_on} is more than {policy.PAYMENT_MAX_DAYS_AHEAD} days ahead"
+                )
+
+            payment_id = self._next_id("pm", "payments", "payment_id")
+            self.conn.execute(
+                "INSERT INTO payments (payment_id, loan_id, amount, due_on, paid_on, status)"
+                " VALUES (?, ?, ?, ?, NULL, 'scheduled')",
+                (payment_id, loan_id, amount, when.isoformat()),
+            )
+            self.conn.execute(
+                "INSERT INTO payment_idempotency "
+                "(case_id, idempotency_key, request_hash, payment_id) VALUES (?, ?, ?, ?)",
+                (case_id, idempotency_key, request_hash, payment_id),
+            )
+            self.conn.commit()
+            return payment_id
+        except Exception:
+            self.conn.rollback()
+            raise
 
     @audited
     def waive_fee(self, case_id: str, fee_id: str) -> bool:

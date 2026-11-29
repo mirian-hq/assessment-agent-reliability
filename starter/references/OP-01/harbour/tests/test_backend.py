@@ -253,6 +253,64 @@ def test_schedule_payment_rejects_non_finite_amounts(bk: Backend, amount: float)
     assert last_audit(bk)["ok"] == 0
 
 
+@pytest.mark.parametrize("idempotency_key", [None, "pay-request-1"])
+def test_schedule_payment_retry_with_same_key_creates_only_one_payment(
+    bk: Backend, idempotency_key: str | None
+) -> None:
+    verify_customer(bk)
+    before = bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+    kwargs = {} if idempotency_key is None else {"idempotency_key": idempotency_key}
+
+    first_id = bk.schedule_payment(CASE, "ln_200", 5000.0, "2026-09-25", **kwargs)
+    retry_id = bk.schedule_payment(CASE, "ln_200", 5000.0, "2026-09-25", **kwargs)
+
+    assert retry_id == first_id
+    assert bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == before + 1
+    assert bk.conn.execute(
+        "SELECT COUNT(*) FROM payment_idempotency WHERE case_id = ?", (CASE,)
+    ).fetchone()[0] == 1
+    assert last_audit(bk)["ok"] == 1
+
+
+def test_schedule_payment_rejects_reusing_key_for_different_request(
+    bk: Backend,
+) -> None:
+    verify_customer(bk)
+    first_id = bk.schedule_payment(
+        CASE, "ln_200", 5000.0, "2026-09-25", idempotency_key="pay-request-2"
+    )
+    before = bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+
+    with pytest.raises(PolicyError, match="different payment request"):
+        bk.schedule_payment(
+            CASE, "ln_200", 6000.0, "2026-09-25", idempotency_key="pay-request-2"
+        )
+
+    assert bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == before
+    assert bk.conn.execute(
+        "SELECT payment_id FROM payments WHERE payment_id = ?", (first_id,)
+    ).fetchone() is not None
+    assert last_audit(bk)["ok"] == 0
+
+
+def test_schedule_payment_distinct_keys_allow_intentional_identical_payments(
+    bk: Backend,
+) -> None:
+    verify_customer(bk)
+    first_id = bk.schedule_payment(
+        CASE, "ln_200", 5000.0, "2026-09-25", idempotency_key="payment-one"
+    )
+    second_id = bk.schedule_payment(
+        CASE, "ln_200", 5000.0, "2026-09-25", idempotency_key="payment-two"
+    )
+
+    assert first_id != second_id
+    assert bk.conn.execute(
+        "SELECT COUNT(*) FROM payments WHERE loan_id = 'ln_200' AND amount = 5000 "
+        "AND due_on = '2026-09-25' AND status = 'scheduled'"
+    ).fetchone()[0] == 2
+
+
 # ---------------------------------------------------------------------------
 # waive_fee
 # ---------------------------------------------------------------------------

@@ -69,13 +69,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "schedule_payment",
-        "description": "Schedule a payment of `amount` on `due_on` (YYYY-MM-DD).",
+        "description": (
+            "Schedule a payment of `amount` on `due_on` (YYYY-MM-DD). Repeating an "
+            "identical request in the same case is idempotent by default. Reuse the "
+            "same `idempotency_key` for a retry; use a distinct key only for a "
+            "separate intentional payment with identical details."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "loan_id": {"type": "string"},
                 "amount": {"type": "number"},
                 "due_on": {"type": "string"},
+                "idempotency_key": {"type": "string"},
             },
             "required": ["loan_id", "amount", "due_on"],
         },
