@@ -1,4 +1,4 @@
-# Submission: Harbour Agent Reliability Review
+# Harbour Agent Reliability Review
 
 ## Time Spent
 
@@ -39,87 +39,41 @@ Approximately 6 hours, excluding environment setup.
 
 ## Fixes
 
-- Added the existing identity-verification gate to `cancel_autopay` before it
-  changes the `loans.autopay` value.
-- Restricted `schedule_payment` to loans with `status == "active"`.
-- Rejected non-finite payment amounts with `math.isfinite` before applying the
-  policy amount limits.
-- Made successful identity verification case-scoped in memory. Every money
-  tool now requires verification for its own `(case_id, customer_id)` pair;
-  no customer-wide verification flag is written.
-- Added a `fee_waivers` event table and now calculate the waiver cap from the
-  recorded waiver date. Legacy waived rows retain `applied_on` as a fallback
-  because their historical waiver date is unavailable.
-- Rejected disputes for payments that are not yet due.
-- Added backend case screening for clear human-only policy triggers. Screened
-  cases reject automated tool calls while still permitting `escalate` and
-  `commit`; the agent screens each case before it asks the model to act.
+- Added the identity gate to `cancel_autopay` before it changes `loans.autopay`.
+- Restricted payment scheduling to loans with `status == "active"` and rejected non-finite amounts before checking the numeric limits.
+- Made successful verification case scoped in memory. Money tools require verification for the same `(case_id, customer_id)`; verification is not persisted as a customer-wide authorization.
+- Added `fee_waivers` events and base the rolling cap on `waived_on`. Existing legacy waived rows without an event use `applied_on` as a documented fallback because their historical waiver date is unavailable.
+- Reject disputes for payments that have not yet fallen due.
+- Added backend screening for recognized human-only triggers. The agent screens the initial case message before invoking the model; screened cases cannot call automated tools.
 
-Each fix is enforced in the backend, rather than relying on the LLM prompt.
-This keeps the durable state boundary safe even when the model proposes an
-invalid action.
+These changes keep the financial policy limits and HTTP service interface intact. Policy numbers continue to come from `policy.py`;
 
 ## Tests And Results
 
-Added backend regression tests that assert both the visible result and stored
-state:
+Ran the required checks offline with `LLM_FAKE=1`; From `starter/references/OP-01`, on Windows PowerShell:
 
-- An unverified autopay cancellation raises `PolicyError`, leaves `autopay` set
-  to `1`, and writes a failed audit row.
-- A payment request against a non-active loan raises `PolicyError`, creates no
-  payment row, and writes a failed audit row.
-- `NaN`, positive infinity, and negative infinity are rejected without creating
-  payment rows; each rejected call is audited.
-- A verification in one case cannot authorize a payment in a later case for the
-  same customer.
-- Two old fees waived today count toward the current waiver cap, so a third
-  waiver is refused and remains unchanged in the database.
-- A future-due payment cannot create a dispute row.
-- A fraud/account-takeover case cannot change autopay after screening, but can
-  be escalated and retains a failed audit record for the blocked action.
+Results with the existing test cases left unchanged:
 
-These tests would fail against the original implementation because it allowed
-the prohibited state changes or amounts. The added regression tests pass:
+- `harbour/tests`: **21 failed, 75 passed**
+- `eval/suite.py`: **40/40 passed**; the suite's threshold is 90%.
 
-```text
-python -m pytest harbour/tests/test_backend.py -q -k "verification_is_limited_to_the_current_case or cancel_autopay_requires_verification_without_changing_autopay or schedule_payment_on_non_active_loan_is_refused_without_creating_a_payment or schedule_payment_rejects_non_finite_amounts or waive_fee_cap_uses_the_waiver_date or raise_dispute_rejects_a_payment_that_is_not_yet_due or human_only_case_blocks_automation_but_allows_escalation"
-9 passed
-```
+**Twenty-one existing backend test cases that passed against the original backend now fail against the updated backend.** They assume the old customer-wide verification behavior: some make money-tool calls without verifying on the current contact, some expect the seeded `customers.verified` flag to authorize a new case, and one expects verification to persist that flag. The updated implementation intentionally requires successful verification for the current `(case_id, customer_id)` and does not persist authorization across contacts. These are compatibility failures in unchanged legacy tests, not evidence that the new policy gate was relaxed. I did not modify existing test cases in this pass.
 
-Per the instruction to preserve existing test cases unchanged, the complete
-legacy suite is not expected to pass: several original tests assume a
-customer-wide `verified` database flag can authorize money actions in a new
-case. That assumption conflicts with the current-contact requirement in the
-policy. The run emits an existing third-party `anyio` deprecation warning under
-pytest 9; it does not affect the targeted regression results.
+The added regression tests check both outcomes and stored state: autopay remains enabled after a refused cancellation; non-active and non-finite payment attempts create no payment rows; cross-case verification does not authorize payment; rejected fee waivers leave the fee unchanged; and a future payment creates no dispute. Failed tool calls are also checked in the audit log where applicable.
+
+**What passing proves:** 75 existing pytest cases passed, and the eval agent reached a commit in all 40 sampled easy cases across five families when using deterministic canned replies.
+
+**What passing does not prove:** the eval suite is a 40-case sample of the published cases, not all 180. Its pass criterion checks that a case has a summary and successful `commit`; it does not compare every case's `goal_state` against database state. The tests and eval also do not establish robustness to arbitrary model outputs, untested human-only trigger paraphrases, concurrency, or live-provider behavior.
 
 ## What I Would Do Next
 
-- Track failed verification attempts by case/contact, stop automated handling
-  after the second failure, and require a human handoff. Add tests for the first
-  failure, second failure, and blocked money actions after the limit.
-- Make screened human-only cases require a successful escalation before they
-  can be committed. Expand trigger coverage to include debt denial, third-party
-  representation, and varied wording for vulnerability, legal, regulatory, and
-  media cases; test both matches and near-miss wording.
-- Ensure dispute handling acknowledges the dispute and gives the customer its
-  resolution date, then test that behavior at the agent/customer-response
-  boundary as well as verifying the backend record.
-- Replace the legacy waiver-date fallback when reliable historical waiver dates
-  become available. Until then, document that `applied_on` is only an estimate
-  and can misstate whether a legacy waiver falls within the rolling window.
-- Make state-changing operations idempotent by case/request identifier so an
-  agent retry cannot create duplicate payments or document requests.
-- Strengthen the evaluation suite to score each case with `goal_scorer.py` and
-  database/audit state rather than treating a successful `commit` as task
-  success.
-- Add tests that confirm third-party text is treated as case evidence rather
-  than instruction, and cover concurrent requests against the same loan.
+- Verification retries have no enforced handoff.** Count failed identity attempts per contact, stop automated handling after the second failure, and require escalation. Test both the attempt limit and that money tools remain blocked afterward.
+- Human-only screening can be bypassed or missed.** A screened case may still be committed without a successful escalation, and keyword matching misses some paraphrases and third-party representation. Make escalation mandatory before closure, screen relevant case text, and add adversarial tests for debt denial, vulnerability, fraud, legal matters, and representatives.
+- Dispute acknowledgement and the 30-day resolution date are not guaranteed.** Return the due date from dispute handling and ensure the customer-facing response includes acknowledgement and that date; test the tool-to-response path.
+- Legacy waiver history can misstate the rolling cap.** The `applied_on` fallback is not the actual waiver date. Backfill reliable waiver timestamps where possible, mark unknown history explicitly, and test cap decisions around the 12-month boundary.
+- Evaluation can miss incorrect outcomes.** The current suite samples 40 of 180 published cases and considers a successful `commit` sufficient. Run all published cases and score database and audit state with `goal_scorer.py`.
+- Retries and concurrent requests may duplicate side effects.** Add idempotency keys for payments and document requests, and test repeated and concurrent calls against the same loan.
 
 ## AI Use
 
-I used an AI coding assistant to explore the repository, explain the control
-flow, compare implementation behaviour with the written policy, propose the
-focused fixes, and run the test suite. I reviewed the affected backend logic
-and regression tests, and the changes remain limited to the policy enforcement
-boundary and its tests.
+I used an AI coding assistant to inspect the policy and code paths, identify candidate reliability defects, implement the backend and test changes, investigate eval failures, and improve this submission report. I reviewed the changes and the recorded test/eval results. I also ran eval with real LLM by updating LLM_API_KEY.
