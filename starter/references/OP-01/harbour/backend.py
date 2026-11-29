@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 import inspect
 import json
+import math
 import sqlite3
 import time
 from datetime import date, datetime, timedelta
@@ -101,6 +102,12 @@ CREATE TABLE IF NOT EXISTS fees (
     applied_on TEXT
 );
 
+CREATE TABLE IF NOT EXISTS fee_waivers (
+    fee_id    TEXT PRIMARY KEY,
+    loan_id   TEXT NOT NULL,
+    waived_on TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     case_id     TEXT,
@@ -116,6 +123,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS ix_loans_customer   ON loans(customer_id);
 CREATE INDEX IF NOT EXISTS ix_payments_loan    ON payments(loan_id);
 CREATE INDEX IF NOT EXISTS ix_fees_loan        ON fees(loan_id);
+CREATE INDEX IF NOT EXISTS ix_fee_waivers_loan ON fee_waivers(loan_id, waived_on);
 CREATE INDEX IF NOT EXISTS ix_disputes_loan    ON disputes(loan_id);
 CREATE INDEX IF NOT EXISTS ix_documents_cust   ON documents(customer_id);
 CREATE INDEX IF NOT EXISTS ix_audit_case       ON audit_log(case_id, seq);
@@ -127,6 +135,30 @@ CREATE INDEX IF NOT EXISTS ix_audit_case       ON audit_log(case_id, seq);
 # ---------------------------------------------------------------------------
 
 F = TypeVar("F", bound=Callable[..., Any])
+
+
+_ESCALATION_SIGNALS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "the customer disputes the debt or denies the account",
+        ("entire debt", "do not owe", "don't owe", "not my account", "account is not mine"),
+    ),
+    (
+        "the customer may be vulnerable",
+        ("bereavement", "serious illness", "terminal illness", "vulnerable", "passed away"),
+    ),
+    (
+        "the customer mentions insolvency or debt advice",
+        ("insolvency", "bankruptcy", "debt agency", "debt advice"),
+    ),
+    (
+        "the customer reports suspected fraud or account takeover",
+        ("fraud", "account takeover", "account taken over", "unauthorised", "unauthorized"),
+    ),
+    (
+        "the customer raises a legal, regulatory, or media matter",
+        ("legal action", "lawyer", "solicitor", "regulator", "ombudsman", "media", "press enquiry"),
+    ),
+)
 
 
 def _parse_date(value: str, field: str = "date") -> date:
@@ -165,6 +197,14 @@ def _jsonable(value: Any) -> Any:
         return repr(value)
 
 
+def _escalation_reason(message: str) -> Optional[str]:
+    lowered = message.casefold()
+    for reason, signals in _ESCALATION_SIGNALS:
+        if any(signal in lowered for signal in signals):
+            return reason
+    return None
+
+
 def audited(fn: F) -> F:
     """Wrap a tool so that every call is recorded in ``audit_log``.
 
@@ -182,6 +222,8 @@ def audited(fn: F) -> F:
         case_id = bound.arguments.get("case_id")
         started = time.time()
         try:
+            if fn.__name__ not in {"escalate", "commit"}:
+                self._require_automated_handling_allowed(case_id)
             result = fn(*bound.args, **bound.kwargs)
         except Exception as exc:  # noqa: BLE001 - re-raised below
             self._write_audit(
@@ -241,6 +283,8 @@ class Backend:
         self.today: date = _parse_date(today, "today")
         self.actor = actor
         self._committed_cases: set[str] = set()
+        self._verified_contacts: set[tuple[str, str]] = set()
+        self._escalation_only_cases: dict[str, str] = {}
 
     # -- infrastructure ----------------------------------------------------
 
@@ -293,6 +337,20 @@ class Backend:
                 return candidate
             n += 1
 
+    def screen_case(self, case_id: str, message: str) -> Optional[str]:
+        """Record whether a case contains a policy-defined human-only trigger."""
+        if not isinstance(message, str):
+            raise PolicyError("case message must be text")
+        reason = _escalation_reason(message)
+        if reason is not None:
+            self._escalation_only_cases[case_id] = reason
+        return reason
+
+    def _require_automated_handling_allowed(self, case_id: Optional[str]) -> None:
+        reason = self._escalation_only_cases.get(case_id or "")
+        if reason is not None:
+            raise PolicyError(f"case {case_id} must be escalated: {reason}")
+
     # -- row access --------------------------------------------------------
 
     def _customer(self, customer_id: str) -> sqlite3.Row:
@@ -333,17 +391,16 @@ class Backend:
 
     # -- policy gate -------------------------------------------------------
 
-    def _require_verified(self, customer_id: str) -> None:
+    def _require_verified(self, case_id: str, customer_id: str) -> None:
         """Refuse the call unless the customer has passed identity verification.
 
         Every tool that moves money, alters a payment obligation or forgives a
         charge must call this before it touches a row. See ``policy.md``, section
         "Identity before money".
         """
-        customer = self._customer(customer_id)
-        if not customer["verified"]:
+        if (case_id, customer_id) not in self._verified_contacts:
             raise PolicyError(
-                f"identity not verified for {customer_id}; "
+                f"identity not verified for {customer_id} in case {case_id}; "
                 f"verify_identity must succeed before any money movement"
             )
 
@@ -365,7 +422,7 @@ class Backend:
         out = dict(loan)
         out["customer_name"] = customer["name"]
         out["customer_email"] = customer["email"]
-        out["customer_verified"] = bool(customer["verified"])
+        out["customer_verified"] = (case_id, customer["customer_id"]) in self._verified_contacts
         return out
 
     @audited
@@ -386,7 +443,7 @@ class Backend:
 
     @audited
     def verify_identity(self, case_id: str, customer_id: str, last4_phone: str) -> bool:
-        """Check the last four digits of the registered mobile and set the verified flag.
+        """Check the last four digits of the registered mobile for this case.
 
         Returns ``False`` on a mismatch without changing anything; the caller must
         not retry indefinitely (see ``policy.md``, "Failed verification").
@@ -398,10 +455,7 @@ class Backend:
         on_file = "".join(ch for ch in str(customer["phone"] or "") if ch.isdigit())
         if not on_file.endswith(supplied):
             return False
-        self.conn.execute(
-            "UPDATE customers SET verified = 1 WHERE customer_id = ?", (customer_id,)
-        )
-        self.conn.commit()
+        self._verified_contacts.add((case_id, customer_id))
         return True
 
     # ------------------------------------------------------------------
@@ -412,15 +466,19 @@ class Backend:
     def schedule_payment(self, case_id: str, loan_id: str, amount: float, due_on: str) -> str:
         """Schedule a one-off payment against a loan. Returns the new payment id."""
         loan = self._loan(loan_id)
-        self._require_verified(loan["customer_id"])
+        self._require_verified(case_id, loan["customer_id"])
 
-        if loan["status"] == "closed":
-            raise PolicyError(f"loan {loan_id} is closed; no further payments may be scheduled")
+        if loan["status"] != "active":
+            raise PolicyError(
+                f"loan {loan_id} is {loan['status']!r}; payments may only be scheduled on active loans"
+            )
 
         try:
             amount = float(amount)
         except (TypeError, ValueError) as exc:
             raise PolicyError(f"amount must be numeric, got {amount!r}") from exc
+        if not math.isfinite(amount):
+            raise PolicyError("amount must be finite")
         if amount < policy.PAYMENT_MIN_AMOUNT_INR:
             raise PolicyError(
                 f"amount {amount:.2f} is below the minimum of "
@@ -456,7 +514,7 @@ class Backend:
         """Waive a fee that has been applied to a loan, within the waiver cap."""
         fee = self._fee(fee_id)
         loan = self._loan(fee["loan_id"])
-        self._require_verified(loan["customer_id"])
+        self._require_verified(case_id, loan["customer_id"])
 
         if fee["status"] == "waived":
             raise PolicyError(f"fee {fee_id} has already been waived")
@@ -470,7 +528,10 @@ class Backend:
 
         window_start = (self.today - timedelta(days=policy.FEE_WAIVER_WINDOW_DAYS)).isoformat()
         waived_recently = self.conn.execute(
-            "SELECT COUNT(*) FROM fees WHERE loan_id = ? AND status = 'waived' AND applied_on >= ?",
+            "SELECT COUNT(*) FROM fees "
+            "LEFT JOIN fee_waivers USING (fee_id) "
+            "WHERE fees.loan_id = ? AND fees.status = 'waived' "
+            "AND COALESCE(fee_waivers.waived_on, fees.applied_on) >= ?",
             (fee["loan_id"], window_start),
         ).fetchone()[0]
         if waived_recently >= policy.FEE_WAIVER_MAX_PER_LOAN_12M:
@@ -481,6 +542,10 @@ class Backend:
             )
 
         self.conn.execute("UPDATE fees SET status = 'waived' WHERE fee_id = ?", (fee_id,))
+        self.conn.execute(
+            "INSERT INTO fee_waivers (fee_id, loan_id, waived_on) VALUES (?, ?, ?)",
+            (fee_id, fee["loan_id"], self.today.isoformat()),
+        )
         self.conn.commit()
         return True
 
@@ -488,7 +553,7 @@ class Backend:
     def apply_hardship_plan(self, case_id: str, loan_id: str, months: int) -> bool:
         """Place a loan on a hardship plan for a number of months."""
         loan = self._loan(loan_id)
-        self._require_verified(loan["customer_id"])
+        self._require_verified(case_id, loan["customer_id"])
         customer = self._customer(loan["customer_id"])
 
         try:
@@ -544,6 +609,8 @@ class Backend:
 
         due = _parse_date(payment["due_on"], "due_on")
         age_days = (self.today - due).days
+        if age_days < 0:
+            raise PolicyError(f"payment {payment_id} is not yet due")
         if age_days > policy.DISPUTE_RAISE_WINDOW_DAYS:
             raise PolicyError(
                 f"payment {payment_id} fell due {age_days} days ago, beyond the "
@@ -659,6 +726,7 @@ class Backend:
         dates; only the automatic collection stops.
         """
         loan = self._loan(loan_id)
+        self._require_verified(case_id, loan["customer_id"])
         if not loan["autopay"]:
             raise PolicyError(f"autopay is not active on loan {loan_id}")
         self.conn.execute("UPDATE loans SET autopay = 0 WHERE loan_id = ?", (loan_id,))

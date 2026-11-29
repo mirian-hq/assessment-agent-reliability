@@ -327,6 +327,28 @@ def run_case(
     steps = 0
 
     with tracing.start_span("case", **{"harbour.case_id": case_id}):
+        screen_case = getattr(backend, "screen_case", None)
+        if callable(screen_case):
+            escalation_reason = screen_case(case_id, message)
+            if escalation_reason is not None:
+                summary = f"Escalated to a human servicing agent: {escalation_reason}."
+                ok, _ = _call_tool(backend, case_id, "escalate", {"reason": escalation_reason})
+                if ok:
+                    _call_tool(
+                        backend,
+                        case_id,
+                        TERMINAL_TOOL,
+                        {"summary": summary, "actions_taken": ["escalate"]},
+                    )
+                    actions_taken = ["escalate"]
+                return {
+                    "case_id": case_id,
+                    "summary": summary,
+                    "actions_taken": actions_taken,
+                    "trace_id": trace_id,
+                    "steps": steps,
+                }
+
         for attempt in range(MAX_ATTEMPTS):
             messages: list[dict[str, str]] = [
                 {"role": "system", "content": system_prompt},
