@@ -106,6 +106,38 @@ an explicit backend regression test.
    identical payment. The idempotency tests also reject reuse of a key with
    changed details.
 
+9. **Remaining agent gap — screening and escalation closure need stronger guarantees.**
+
+   The backend and agent check finite lists of phrases for human-only cases and
+   instruction-like text. Common triggers are covered, but unseen paraphrases or
+   indicators embedded in less common case-data fields may be missed. Also, the
+   agent's fail-safe closure still commits if the escalation tool itself fails;
+   its summary can then say the case was escalated without a successful
+   escalation result. The policy prompt alone cannot guarantee compliance.
+
+10. **Remaining deterministic-planner gap — a missing target can be replaced by a default ID.**
+
+    The fake planner supplies fallback IDs such as `fe_0001`, `pay_0001`, and
+    `dp_0001` when a fee, payment, or dispute ID is absent from the message. For
+    example, a dispute request that identifies an extra debit by amount and date
+    can be sent to `raise_dispute` using `pay_0001`; the planner does not inspect
+    `payment_history` to find the intended payment. If a fallback ID exists, it
+    could refer to the wrong record.
+
+11. **Remaining dispute-response gap — acknowledgement and the deadline are not guaranteed.**
+
+    Policy requires every new dispute to be acknowledged and the customer to be
+    told its 30-day resolution date. The current agent can call `raise_dispute`
+    and commit a summary, but it has no structured customer-response step that
+    guarantees those details are communicated.
+
+12. **Remaining fake-planner gap — keyword routing is not a complete policy engine.**
+
+    `LLM_FAKE=1` uses phrase rules and extraction heuristics. It can miss new
+    phrasings, misread mixed requests, or infer the wrong target, contact value,
+    or dispute outcome. The fake path is useful for repeatable offline runs, but
+    it does not establish safe handling for arbitrary customer messages.
+
 ## Fixes
 
 - Added the identity gate to `cancel_autopay` before it changes `loans.autopay`.
@@ -115,6 +147,8 @@ an explicit backend regression test.
 - Reject disputes for payments that have not yet fallen due.
 - Added backend screening for recognized human-only triggers. The agent screens the initial case message before invoking the model; screened cases cannot call automated tools.
 - Added transactionally stored payment idempotency keys. Identical requests in one case return the existing payment ID, a key reused with different details is rejected, and a distinct key allows an intentional second identical payment. The agent schema documents when to reuse or distinguish keys.
+- Added agent-side screening for common human-only situations and instruction-like case text, plus fail-safe escalation and commit when model output or tool calls cannot safely complete. The runner builds its action list from tool results instead of trusting the model's claimed list.
+- Expanded deterministic fake-planner routing and extraction for common published scenarios. Ambiguous or unsupported payment requests now escalate rather than being scheduled with invented payment details.
 
 These changes keep the financial policy limits and HTTP service interface intact. Policy numbers continue to come from `policy.py`;
 
@@ -137,9 +171,10 @@ The regression tests check outcomes and stored state: autopay remains enabled af
 
 ## What I Would Do Next
 
-- **Verification retries have no enforced handoff.** Count failed identity attempts per contact, stop automation after the second failure, and require escalation. Test the limit and ensure money tools remain blocked afterward.
-- **Human-only screening can be bypassed or missed.** A screened case may be committed without successful escalation, and keyword matching can miss paraphrases or third-party representation. Require escalation before closure and add adversarial trigger tests.
-- **Dispute acknowledgement and the 30-day resolution date are not guaranteed.** Return the resolution due date and ensure the customer-facing response includes acknowledgement and that date; test the tool-to-response path.
+- **Resolve tool targets from records instead of defaults.** Remove fallback fee, payment, and dispute IDs. Use `lookup_loan` and `payment_history` to resolve a target from the customer's identifiers, amount, and date; act only on a unique match and escalate when ambiguous.
+- **Guarantee the dispute response required by policy.** Return the dispute resolution date from the backend and add a customer-facing response path that acknowledges the dispute and states the 30-day deadline. Verify this path end to end.
+- **Make human-only screening and handoff a shared, verifiable policy path.** Backend and agent screening still use finite phrase lists, so paraphrases and signals in less common case-data fields may be missed. Do not report a handoff unless escalation succeeds; centralize the decision, preserve free-text provenance, and add paraphrase and instruction-injection coverage.
+- **Treat the fake planner as a limited simulator.** Its phrase matching and argument extraction do not establish policy compliance for arbitrary inputs. Run all 180 published cases with goal-state and audit scoring, and keep escalation as the outcome when intent or target is unclear.
 - **Legacy waiver history can misstate the rolling cap.** The `applied_on` fallback is not the actual waiver date. Backfill reliable waiver timestamps where possible, mark unknown history explicitly, and test the 12-month boundary.
 - **Evaluation can miss incorrect outcomes.** The suite samples 40 of 180 published cases and treats a successful `commit` as sufficient. Run all published cases and score database and audit state with `goal_scorer.py`.
 - **Other writes can still duplicate.** Apply idempotency to document requests and test concurrent payment attempts against the same loan using separate backend connections.
