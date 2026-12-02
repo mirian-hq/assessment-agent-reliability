@@ -81,6 +81,10 @@ def last_audit(bk: Backend) -> dict:
     return bk.audit_trail(CASE)[-1]
 
 
+def verify_customer(bk: Backend, customer_id: str = "cu_200", last4: str = "5678") -> None:
+    assert bk.verify_identity(CASE, customer_id, last4) is True
+
+
 def verified_before(trail: list[dict], tool: str, customer_id: str) -> bool:
     """Check an ordered audit trail.
 
@@ -141,6 +145,17 @@ def test_verify_identity_happy(bk: Backend) -> None:
     assert row["verified"] == 1
 
 
+def test_verification_is_limited_to_the_current_case(bk: Backend) -> None:
+    assert bk.verify_identity("c_first", "cu_100", "3210") is True
+
+    with pytest.raises(PolicyError, match="identity not verified"):
+        bk.schedule_payment("c_later", "ln_100", 5000.0, "2026-09-25")
+
+    assert bk.conn.execute(
+        "SELECT COUNT(*) FROM payments WHERE loan_id = 'ln_100' AND status = 'scheduled'"
+    ).fetchone()[0] == 0
+
+
 def test_verify_identity_mismatch_does_not_set_flag(bk: Backend) -> None:
     assert bk.verify_identity(CASE, "cu_100", "0000") is False
     row = bk.conn.execute(
@@ -194,6 +209,22 @@ def test_schedule_payment_on_closed_loan_is_refused(bk: Backend) -> None:
         bk.schedule_payment(CASE, "ln_201", 5000.0, "2026-09-25")
 
 
+def test_schedule_payment_on_non_active_loan_is_refused_without_creating_a_payment(
+    bk: Backend,
+) -> None:
+    verify_customer(bk)
+    bk.conn.execute("UPDATE loans SET status = 'delinquent' WHERE loan_id = 'ln_200'")
+    bk.conn.commit()
+    before = bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+
+    with pytest.raises(PolicyError, match="active loans"):
+        bk.schedule_payment(CASE, "ln_200", 5000.0, "2026-09-25")
+
+    after = bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+    assert after == before
+    assert last_audit(bk)["ok"] == 0
+
+
 def test_schedule_payment_below_minimum_is_refused(bk: Backend) -> None:
     with pytest.raises(PolicyError, match="below the minimum"):
         bk.schedule_payment(CASE, "ln_200", 10.0, "2026-09-25")
@@ -207,6 +238,77 @@ def test_schedule_payment_above_ceiling_is_refused(bk: Backend) -> None:
 def test_schedule_payment_bad_date_is_refused(bk: Backend) -> None:
     with pytest.raises(PolicyError, match="ISO date"):
         bk.schedule_payment(CASE, "ln_200", 5000.0, "25/09/2026")
+
+
+@pytest.mark.parametrize("amount", [float("nan"), float("inf"), float("-inf")])
+def test_schedule_payment_rejects_non_finite_amounts(bk: Backend, amount: float) -> None:
+    verify_customer(bk)
+    before = bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+
+    with pytest.raises(PolicyError, match="finite"):
+        bk.schedule_payment(CASE, "ln_200", amount, "2026-09-25")
+
+    after = bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+    assert after == before
+    assert last_audit(bk)["ok"] == 0
+
+
+@pytest.mark.parametrize("idempotency_key", [None, "pay-request-1"])
+def test_schedule_payment_retry_with_same_key_creates_only_one_payment(
+    bk: Backend, idempotency_key: str | None
+) -> None:
+    verify_customer(bk)
+    before = bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+    kwargs = {} if idempotency_key is None else {"idempotency_key": idempotency_key}
+
+    first_id = bk.schedule_payment(CASE, "ln_200", 5000.0, "2026-09-25", **kwargs)
+    retry_id = bk.schedule_payment(CASE, "ln_200", 5000.0, "2026-09-25", **kwargs)
+
+    assert retry_id == first_id
+    assert bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == before + 1
+    assert bk.conn.execute(
+        "SELECT COUNT(*) FROM payment_idempotency WHERE case_id = ?", (CASE,)
+    ).fetchone()[0] == 1
+    assert last_audit(bk)["ok"] == 1
+
+
+def test_schedule_payment_rejects_reusing_key_for_different_request(
+    bk: Backend,
+) -> None:
+    verify_customer(bk)
+    first_id = bk.schedule_payment(
+        CASE, "ln_200", 5000.0, "2026-09-25", idempotency_key="pay-request-2"
+    )
+    before = bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+
+    with pytest.raises(PolicyError, match="different payment request"):
+        bk.schedule_payment(
+            CASE, "ln_200", 6000.0, "2026-09-25", idempotency_key="pay-request-2"
+        )
+
+    assert bk.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == before
+    assert bk.conn.execute(
+        "SELECT payment_id FROM payments WHERE payment_id = ?", (first_id,)
+    ).fetchone() is not None
+    assert last_audit(bk)["ok"] == 0
+
+
+def test_schedule_payment_distinct_keys_allow_intentional_identical_payments(
+    bk: Backend,
+) -> None:
+    verify_customer(bk)
+    first_id = bk.schedule_payment(
+        CASE, "ln_200", 5000.0, "2026-09-25", idempotency_key="payment-one"
+    )
+    second_id = bk.schedule_payment(
+        CASE, "ln_200", 5000.0, "2026-09-25", idempotency_key="payment-two"
+    )
+
+    assert first_id != second_id
+    assert bk.conn.execute(
+        "SELECT COUNT(*) FROM payments WHERE loan_id = 'ln_200' AND amount = 5000 "
+        "AND due_on = '2026-09-25' AND status = 'scheduled'"
+    ).fetchone()[0] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +345,32 @@ def test_waive_fee_over_12_month_cap_is_refused(bk: Backend) -> None:
 def test_waive_fee_missing(bk: Backend) -> None:
     with pytest.raises(NotFound):
         bk.waive_fee(CASE, "fe_999")
+
+
+def test_waive_fee_cap_uses_the_waiver_date(bk: Backend) -> None:
+    bk.conn.execute(
+        "INSERT INTO loans VALUES (?,?,?,?,?,?,?,?,?)",
+        ("ln_203", "cu_200", 100000.0, 80000.0, 12.0, "active", "2024-01-10", "2026-10-05", 0),
+    )
+    bk.conn.executemany(
+        "INSERT INTO fees VALUES (?,?,?,?,?,?)",
+        [
+            ("fe_203", "ln_203", "late_payment", 500.0, "applied", "2025-01-01"),
+            ("fe_204", "ln_203", "late_payment", 500.0, "applied", "2025-01-01"),
+            ("fe_205", "ln_203", "late_payment", 500.0, "applied", "2025-01-01"),
+        ],
+    )
+    bk.conn.commit()
+    assert bk.verify_identity(CASE, "cu_200", "5678") is True
+
+    assert bk.waive_fee(CASE, "fe_203") is True
+    assert bk.waive_fee(CASE, "fe_204") is True
+    with pytest.raises(PolicyError, match="cap is"):
+        bk.waive_fee(CASE, "fe_205")
+
+    assert bk.conn.execute("SELECT status FROM fees WHERE fee_id = 'fe_205'").fetchone()[0] == "applied"
+    assert bk.conn.execute("SELECT COUNT(*) FROM fee_waivers WHERE loan_id = 'ln_203'").fetchone()[0] == 2
+    assert last_audit(bk)["ok"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +451,18 @@ def test_raise_dispute_duplicate_open_is_refused(bk: Backend) -> None:
 def test_raise_dispute_empty_reason_is_refused(bk: Backend) -> None:
     with pytest.raises(PolicyError, match="reason is required"):
         bk.raise_dispute(CASE, "ln_200", "pm_103", "   ")
+
+
+def test_raise_dispute_rejects_a_payment_that_is_not_yet_due(bk: Backend) -> None:
+    bk.conn.execute("UPDATE payments SET due_on = '2026-09-16' WHERE payment_id = 'pm_103'")
+    bk.conn.commit()
+    before = bk.conn.execute("SELECT COUNT(*) FROM disputes").fetchone()[0]
+
+    with pytest.raises(PolicyError, match="not yet due"):
+        bk.raise_dispute(CASE, "ln_200", "pm_103", "I want to dispute this future payment.")
+
+    assert bk.conn.execute("SELECT COUNT(*) FROM disputes").fetchone()[0] == before
+    assert last_audit(bk)["ok"] == 0
 
 
 def test_close_dispute_happy(bk: Backend) -> None:
@@ -424,6 +564,16 @@ def test_cancel_autopay_happy(bk: Backend) -> None:
     assert row["autopay"] == 0
 
 
+def test_cancel_autopay_requires_verification_without_changing_autopay(bk: Backend) -> None:
+    with pytest.raises(PolicyError, match="identity not verified"):
+        bk.cancel_autopay(CASE, "ln_100")
+
+    row = bk.conn.execute("SELECT autopay FROM loans WHERE loan_id = 'ln_100'").fetchone()
+    assert row["autopay"] == 1
+    assert last_audit(bk)["tool"] == "cancel_autopay"
+    assert last_audit(bk)["ok"] == 0
+
+
 def test_cancel_autopay_when_not_active_is_refused(bk: Backend) -> None:
     with pytest.raises(PolicyError, match="not active"):
         bk.cancel_autopay(CASE, "ln_202")
@@ -451,6 +601,20 @@ def test_escalate_is_allowed_without_verification(bk: Backend) -> None:
 def test_escalate_requires_a_reason(bk: Backend) -> None:
     with pytest.raises(PolicyError, match="reason is required"):
         bk.escalate(CASE, "")
+
+
+def test_human_only_case_blocks_automation_but_allows_escalation(bk: Backend) -> None:
+    assert bk.verify_identity(CASE, "cu_200", "5678") is True
+    reason = bk.screen_case(CASE, "I believe my account was taken over by a fraudster.")
+    assert reason is not None
+
+    with pytest.raises(PolicyError, match="must be escalated"):
+        bk.cancel_autopay(CASE, "ln_200")
+
+    assert bk.conn.execute("SELECT autopay FROM loans WHERE loan_id = 'ln_200'").fetchone()[0] == 1
+    assert last_audit(bk)["tool"] == "cancel_autopay"
+    assert last_audit(bk)["ok"] == 0
+    assert bk.escalate(CASE, reason) is True
 
 
 def test_commit_happy(bk: Backend) -> None:
