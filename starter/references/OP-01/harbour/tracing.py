@@ -18,6 +18,7 @@ import os
 import threading
 import time
 import uuid
+import warnings
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -56,11 +57,26 @@ def _new_id(width: int) -> str:
     return uuid.uuid4().hex[:width]
 
 
-def _price(model: str, input_tokens: int, output_tokens: int) -> float:
-    """USD cost of a single model call, rounded to six decimal places."""
-    per_in, per_out = _MODEL_PRICES.get(model, _FALLBACK_PRICE)
+def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
+    """USD cost of a model call, tolerant of dated and ``-fake`` model names."""
+    name = str(model)
+    if name.endswith("-fake"):
+        name = name[: -len("-fake")]
+    if name in _MODEL_PRICES:
+        per_in, per_out = _MODEL_PRICES[name]
+    else:
+        matches = [key for key in _MODEL_PRICES if name.startswith(key + "-")]
+        if matches:
+            per_in, per_out = _MODEL_PRICES[max(matches, key=len)]
+        else:
+            per_in, per_out = _FALLBACK_PRICE
     cost = (input_tokens * per_in + output_tokens * per_out) / 1_000_000.0
     return round(cost, 6)
+
+
+def _price(model: str, input_tokens: int, output_tokens: int) -> float:
+    """USD cost of a single model call, rounded to six decimal places."""
+    return estimate_cost_usd(model, input_tokens, output_tokens)
 
 
 def current_trace_id() -> str:
@@ -91,11 +107,18 @@ def new_trace(trace_id: str | None = None) -> str:
 
 def _emit(record: dict[str, Any]) -> None:
     path = trace_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, default=str, separators=(",", ":"))
-    with _write_lock:
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _write_lock:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+    except OSError as exc:
+        warnings.warn(
+            f"harbour tracing: could not write span to {path}: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
 
 class Span:
@@ -153,13 +176,14 @@ def record_tool_call(
     error: str | None = None,
 ) -> None:
     """Emit a span describing one backend tool invocation."""
+    end_ms = int(time.time() * 1000)
     record = {
         "trace_id": current_trace_id(),
         "span_id": _new_id(16),
         "parent_span_id": _span_id.get(),
         "name": f"tool {tool}",
-        "start_ms": int(time.time() * 1000) - duration_ms,
-        "end_ms": int(time.time() * 1000),
+        "start_ms": end_ms - max(0, int(duration_ms)),
+        "end_ms": end_ms,
         "attributes": {
             "gen_ai.operation.name": "execute_tool",
             "gen_ai.tool.name": tool,
