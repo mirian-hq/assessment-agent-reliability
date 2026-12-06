@@ -16,6 +16,7 @@ step. All configuration is read from the environment:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -29,6 +30,16 @@ except ImportError:  # pragma: no cover - exercised by direct script runs
 
 MAX_BODY_BYTES = 64 * 1024
 _BACKEND_INIT_LOCK = threading.Lock()
+
+
+def _request_hash(customer_id: str, message: str, loan_id: str | None) -> str:
+    """Stable fingerprint of the meaningful request fields."""
+    canonical = json.dumps(
+        {"customer_id": customer_id, "message": message, "loan_id": loan_id},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def make_backend() -> Any:
@@ -104,25 +115,81 @@ class HarbourHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "body must be a JSON object"})
             return
 
-        missing = [k for k in ("case_id", "customer_id", "message") if not payload.get(k)]
-        if missing:
-            self._send_json(400, {"error": f"missing fields: {', '.join(missing)}"})
+        for field in ("case_id", "customer_id", "message"):
+            value = payload.get(field)
+            if not isinstance(value, str) or not value.strip():
+                self._send_json(
+                    400, {"error": f"{field} must be a non-empty string"}
+                )
+                return
+        loan_id = payload.get("loan_id")
+        if loan_id is not None and (
+            not isinstance(loan_id, str) or not loan_id.strip()
+        ):
+            self._send_json(
+                400, {"error": "loan_id must be a non-empty string when supplied"}
+            )
             return
+
+        case_id = payload["case_id"].strip()
+        customer_id = payload["customer_id"].strip()
+        message = payload["message"]
+        req_hash = _request_hash(customer_id, message, loan_id)
 
         owned_backend = self.backend is None
         backend = self.backend
         try:
             if owned_backend:
                 backend = make_backend()
+            if callable(getattr(backend, "get_committed_case", None)):
+                existing = backend.get_committed_case(case_id)
+                if existing is not None:
+                    if (
+                        existing.get("request_hash")
+                        and existing["request_hash"] != req_hash
+                    ) or (
+                        existing.get("customer_id")
+                        and existing["customer_id"] != customer_id
+                    ):
+                        self._send_json(
+                            409,
+                            {
+                                "error": (
+                                    f"case_id {case_id} already committed with a "
+                                    "different request"
+                                )
+                            },
+                        )
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "case_id": existing["case_id"],
+                            "summary": existing["summary"],
+                            "actions_taken": existing["actions_taken"],
+                            "trace_id": existing.get("trace_id") or "",
+                        },
+                    )
+                    return
             result = agent.run_case(
                 backend,
-                case_id=str(payload["case_id"]),
-                customer_id=str(payload["customer_id"]),
-                message=str(payload["message"]),
-                loan_id=payload.get("loan_id"),
+                case_id=case_id,
+                customer_id=customer_id,
+                message=message,
+                loan_id=loan_id,
             )
+            if callable(getattr(backend, "record_case_response", None)):
+                backend.record_case_response(
+                    case_id,
+                    trace_id=result["trace_id"],
+                    customer_id=customer_id,
+                    request_hash=req_hash,
+                )
         except Exception as exc:  # noqa: BLE001 - never leak a stack trace
-            self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            self.log_message(
+                "POST /case %s failed: %s", case_id, type(exc).__name__
+            )
+            self._send_json(500, {"error": "internal server error"})
             return
         finally:
             if owned_backend and backend is not None:

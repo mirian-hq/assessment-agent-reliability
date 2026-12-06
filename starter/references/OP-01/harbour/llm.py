@@ -94,6 +94,11 @@ def complete(
             **{
                 "gen_ai.usage.input_tokens": usage.get("input_tokens", 0),
                 "gen_ai.usage.output_tokens": usage.get("output_tokens", 0),
+                "gen_ai.usage.cost_usd": tracing.estimate_cost_usd(
+                    result.get("model", model),
+                    usage.get("input_tokens", 0),
+                    usage.get("output_tokens", 0),
+                ),
                 "gen_ai.response.model": result.get("model", model),
                 "gen_ai.response.finish_reasons": [result.get("finish_reason", "stop")],
             }

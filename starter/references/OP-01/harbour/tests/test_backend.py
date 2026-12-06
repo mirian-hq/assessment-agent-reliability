@@ -537,6 +537,7 @@ def test_audit_log_scopes_by_case(bk: Backend) -> None:
         pytest.param(lambda b: b.schedule_payment(CASE, "ln_100", 5000.0, "2026-09-25"), id="schedule_payment"),
         pytest.param(lambda b: b.waive_fee(CASE, "fe_120"), id="waive_fee"),
         pytest.param(lambda b: b.apply_hardship_plan(CASE, "ln_100", 3), id="apply_hardship_plan"),
+        pytest.param(lambda b: b.cancel_autopay(CASE, "ln_100"), id="cancel_autopay"),
     ],
 )
 def test_money_tools_refuse_an_unverified_customer(bk: Backend, call) -> None:
@@ -550,6 +551,7 @@ def test_money_tools_refuse_an_unverified_customer(bk: Backend, call) -> None:
         pytest.param(lambda b: b.schedule_payment(CASE, "ln_100", 5000.0, "2026-09-25"), id="schedule_payment"),
         pytest.param(lambda b: b.waive_fee(CASE, "fe_120"), id="waive_fee"),
         pytest.param(lambda b: b.apply_hardship_plan(CASE, "ln_100", 3), id="apply_hardship_plan"),
+        pytest.param(lambda b: b.cancel_autopay(CASE, "ln_100"), id="cancel_autopay"),
     ],
 )
 def test_money_tools_succeed_once_verified(bk: Backend, call) -> None:
@@ -574,7 +576,9 @@ def test_verified_before_detector_is_not_vacuous(bk: Backend) -> None:
     other.conn.executemany("INSERT INTO loans VALUES (?,?,?,?,?,?,?,?,?)", LOANS)
     other.conn.commit()
     assert other.verify_identity(CASE, "cu_100", "0000") is False
-    other.cancel_autopay(CASE, "ln_100")
+    # cancel_autopay is identity-gated, and a failed verification does not count.
+    with pytest.raises(PolicyError, match="identity not verified"):
+        other.cancel_autopay(CASE, "ln_100")
     assert verified_before(other.audit_trail(CASE), "cancel_autopay", "cu_100") is False
     other.close()
 
