@@ -542,39 +542,40 @@ def test_tool_spans_cost_pricing_and_resilient_trace_sink(tmp_path, monkeypatch)
 
 
 def test_http_rejects_whitespace_fields_nonstring_loan_id_and_hides_500_details(
-    monkeypatch,
+    tmp_path, monkeypatch
 ) -> None:
-    backend = Backend(":memory:", today=policy.TODAY)
-    try:
-        with _running_server(backend) as base:
-            status, _ = _post(
-                base, {"case_id": "c_bad1", "customer_id": "cu_001", "message": "   "}
-            )
-            assert status == 400
-            status, _ = _post(
-                base,
-                {
-                    "case_id": "c_bad2",
-                    "customer_id": "cu_001",
-                    "message": "hello",
-                    "loan_id": 12345,
-                },
-            )
-            assert status == 400
+    monkeypatch.setenv("HARBOUR_DB", str(tmp_path / "errors.db"))
+    called = {"boom": False}
 
-            def boom(*args, **kwargs):
-                raise RuntimeError("secret-gateway-token https://internal.local")
+    def boom(*args, **kwargs):
+        called["boom"] = True
+        raise RuntimeError("secret-gateway-token https://internal.local")
 
-            monkeypatch.setattr(service.agent, "run_case", boom)
-            status, body = _post(
-                base, {"case_id": "c_bad3", "customer_id": "cu_001", "message": "hello"}
-            )
-            assert status == 500
-            text = json.dumps(body)
-            assert "secret-gateway-token" not in text
-            assert "internal.local" not in text
-    finally:
-        backend.close()
+    with _running_server() as base:
+        status, _ = _post(
+            base, {"case_id": "c_bad1", "customer_id": "cu_001", "message": "   "}
+        )
+        assert status == 400
+        status, _ = _post(
+            base,
+            {
+                "case_id": "c_bad2",
+                "customer_id": "cu_001",
+                "message": "hello",
+                "loan_id": 12345,
+            },
+        )
+        assert status == 400
+
+        monkeypatch.setattr(service.agent, "run_case", boom)
+        status, body = _post(
+            base, {"case_id": "c_bad3", "customer_id": "cu_001", "message": "hello"}
+        )
+        assert status == 500
+        assert called["boom"] is True
+        text = json.dumps(body)
+        assert "secret-gateway-token" not in text
+        assert "internal.local" not in text
 
 
 # ---------------------------------------------------------------------------
