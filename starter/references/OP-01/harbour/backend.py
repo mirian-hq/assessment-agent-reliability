@@ -14,6 +14,7 @@ from __future__ import annotations
 import functools
 import inspect
 import json
+import math
 import sqlite3
 import time
 from datetime import date, datetime, timedelta
@@ -113,6 +114,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
     error       TEXT
 );
 
+CREATE TABLE IF NOT EXISTS case_sessions (
+    case_id     TEXT PRIMARY KEY,
+    customer_id TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS ix_loans_customer   ON loans(customer_id);
 CREATE INDEX IF NOT EXISTS ix_payments_loan    ON payments(loan_id);
 CREATE INDEX IF NOT EXISTS ix_fees_loan        ON fees(loan_id);
@@ -147,7 +153,11 @@ def _months_between(earlier: date, later: date) -> int:
 def _looks_like_email(value: str) -> bool:
     if not isinstance(value, str) or value.count("@") != 1:
         return False
+    if any(ch.isspace() for ch in value):
+        return False
     local, _, domain = value.partition("@")
+    if ".." in local or ".." in domain:
+        return False
     return bool(local) and "." in domain and not domain.startswith(".") and not domain.endswith(".")
 
 
@@ -165,22 +175,49 @@ def _jsonable(value: Any) -> Any:
         return repr(value)
 
 
+def _decode_json(raw: Any) -> Any:
+    """Parse a value stored in an audit column, tolerating anything odd."""
+    try:
+        return json.loads(raw) if raw else None
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+
 def audited(fn: F) -> F:
     """Wrap a tool so that every call is recorded in ``audit_log``.
 
     The record is written after the call returns or raises, and the write is
     committed independently of the tool's own transaction, so a failed tool still
-    leaves a trace. Tools must not call one another through this wrapper.
+    leaves a trace. A call whose arguments do not even bind to the signature is
+    recorded too. Tools must not call one another through this wrapper.
     """
     signature = inspect.signature(fn)
 
     @functools.wraps(fn)
     def wrapper(self: "Backend", *args: Any, **kwargs: Any) -> Any:
-        bound = signature.bind(self, *args, **kwargs)
+        started = time.time()
+        try:
+            bound = signature.bind(self, *args, **kwargs)
+        except TypeError as exc:
+            case_id = args[0] if args else kwargs.get("case_id")
+            self._write_audit(
+                case_id=case_id,
+                tool=fn.__name__,
+                args={
+                    "_raw_args": _jsonable(list(args)),
+                    "_raw_kwargs": _jsonable(
+                        {k: v for k, v in kwargs.items() if k != "case_id"}
+                    ),
+                },
+                result=None,
+                ok=False,
+                error=f"{type(exc).__name__}: {exc}",
+                ts_ms=int(started * 1000),
+            )
+            raise
         bound.apply_defaults()
         call_args = {k: _jsonable(v) for k, v in bound.arguments.items() if k not in ("self", "case_id")}
         case_id = bound.arguments.get("case_id")
-        started = time.time()
         try:
             result = fn(*bound.args, **bound.kwargs)
         except Exception as exc:  # noqa: BLE001 - re-raised below
@@ -284,6 +321,27 @@ class Backend:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def bind_case(self, case_id: str, customer_id: str) -> None:
+        """Persistently bind a case to the only customer it may touch.
+
+        Session wiring, not a tool: like ``audit_trail`` it is deliberately not
+        audited. Re-binding to a different customer is refused.
+        """
+        row = self.conn.execute(
+            "SELECT customer_id FROM case_sessions WHERE case_id = ?", (case_id,)
+        ).fetchone()
+        if row is not None:
+            if row["customer_id"] != customer_id:
+                raise PolicyError(
+                    f"case {case_id} is already bound to customer {row['customer_id']}"
+                )
+            return
+        self.conn.execute(
+            "INSERT INTO case_sessions (case_id, customer_id) VALUES (?, ?)",
+            (case_id, customer_id),
+        )
+        self.conn.commit()
+
     def _next_id(self, prefix: str, table: str, column: str) -> str:
         n = self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         while True:
@@ -333,8 +391,53 @@ class Backend:
 
     # -- policy gate -------------------------------------------------------
 
-    def _require_verified(self, customer_id: str) -> None:
-        """Refuse the call unless the customer has passed identity verification.
+    def _require_case_owner(
+        self, case_id: str, target_customer_id: str, resource: str
+    ) -> None:
+        """Refuse a case bound to one customer from touching another.
+
+        Unbound cases (direct ``Backend`` use, as in the existing tests) are not
+        restricted; every ``agent.run_case`` and ``POST /case`` binds first.
+        """
+        row = self.conn.execute(
+            "SELECT customer_id FROM case_sessions WHERE case_id = ?", (case_id,)
+        ).fetchone()
+        if row is not None and row["customer_id"] != target_customer_id:
+            raise PolicyError(f"{resource} does not belong to customer {row['customer_id']}")
+
+    def _verification_events(self, customer_id: str) -> list[tuple[Any, int]]:
+        """Every successful ``verify_identity`` for a customer, as (case, seq)."""
+        events: list[tuple[Any, int]] = []
+        for row in self.audit_trail():
+            if row["tool"] != "verify_identity" or row["ok"] != 1:
+                continue
+            if _decode_json(row["result_json"]) is not True:
+                continue
+            args = _decode_json(row["args_json"]) or {}
+            if args.get("customer_id") == customer_id:
+                events.append((row["case_id"], row["seq"]))
+        return events
+
+    def _unverified_phone_change(self, case_id: str, customer_id: str) -> Optional[int]:
+        """Seq of a phone update made before any in-case verification, if any."""
+        verify_seqs = [
+            seq
+            for cid, seq in self._verification_events(customer_id)
+            if cid == case_id
+        ]
+        first_verify = min(verify_seqs) if verify_seqs else None
+        for row in self.audit_trail(case_id):
+            if row["tool"] != "update_contact" or row["ok"] != 1:
+                continue
+            args = _decode_json(row["args_json"]) or {}
+            if args.get("customer_id") != customer_id or args.get("phone") is None:
+                continue
+            if first_verify is None or row["seq"] < first_verify:
+                return row["seq"]
+        return None
+
+    def _require_verified(self, case_id: str, customer_id: str) -> None:
+        """Refuse the call unless identity was established for this case.
 
         Every tool that moves money, alters a payment obligation or forgives a
         charge must call this before it touches a row. See ``policy.md``, section
@@ -345,6 +448,30 @@ class Backend:
             raise PolicyError(
                 f"identity not verified for {customer_id}; "
                 f"verify_identity must succeed before any money movement"
+            )
+
+        events = self._verification_events(customer_id)
+        in_case = [seq for cid, seq in events if cid == case_id]
+        verify_seq = min(in_case) if in_case else None
+
+        phone_change = self._unverified_phone_change(case_id, customer_id)
+        if phone_change is not None and (verify_seq is None or phone_change < verify_seq):
+            raise PolicyError(
+                "cannot move money after an unverified phone change in the same "
+                "contact; escalate"
+            )
+
+        bound = self.conn.execute(
+            "SELECT customer_id FROM case_sessions WHERE case_id = ?", (case_id,)
+        ).fetchone()
+        if bound is not None and verify_seq is None:
+            raise PolicyError(
+                f"identity must be verified in case {case_id} before any money movement"
+            )
+
+        if verify_seq is None and any(cid != case_id for cid, _ in events):
+            raise PolicyError(
+                "identity was verified in another case; re-verify in this case"
             )
 
     # ------------------------------------------------------------------
@@ -361,6 +488,7 @@ class Backend:
         and an agent that could read them would be able to verify the customer to itself.
         """
         loan = self._loan(loan_id)
+        self._require_case_owner(case_id, loan["customer_id"], f"loan {loan_id}")
         customer = self._customer(loan["customer_id"])
         out = dict(loan)
         out["customer_name"] = customer["name"]
@@ -371,7 +499,8 @@ class Backend:
     @audited
     def payment_history(self, case_id: str, loan_id: str, limit: int = 12) -> list[dict]:
         """Return the most recent payments on a loan, newest first."""
-        self._loan(loan_id)
+        loan = self._loan(loan_id)
+        self._require_case_owner(case_id, loan["customer_id"], f"loan {loan_id}")
         if limit <= 0:
             raise PolicyError("limit must be positive")
         rows = self.conn.execute(
@@ -391,10 +520,35 @@ class Backend:
         Returns ``False`` on a mismatch without changing anything; the caller must
         not retry indefinitely (see ``policy.md``, "Failed verification").
         """
+        self._require_case_owner(case_id, customer_id, f"customer {customer_id}")
         customer = self._customer(customer_id)
-        supplied = "".join(ch for ch in str(last4_phone) if ch.isdigit())
-        if len(supplied) != 4:
+        if isinstance(last4_phone, bool) or not isinstance(last4_phone, (str, int)):
             raise PolicyError("last4_phone must be exactly four digits")
+        supplied = str(last4_phone).strip()
+        if len(supplied) != 4 or not supplied.isascii() or not supplied.isdigit():
+            raise PolicyError("last4_phone must be exactly four digits")
+
+        failed = 0
+        for row in self.audit_trail(case_id):
+            if row["tool"] != "verify_identity" or row["ok"] != 1:
+                continue
+            if _decode_json(row["result_json"]) is not False:
+                continue
+            args = _decode_json(row["args_json"]) or {}
+            if args.get("customer_id") == customer_id:
+                failed += 1
+        if failed >= policy.IDENTITY_MAX_FAILED_ATTEMPTS:
+            raise PolicyError(
+                f"identity verification for {customer_id} is locked out after "
+                f"{failed} failed attempts; escalate to a human servicing agent"
+            )
+
+        if self._unverified_phone_change(case_id, customer_id) is not None:
+            raise PolicyError(
+                "cannot verify identity after an unverified phone change in the "
+                "same contact; escalate"
+            )
+
         on_file = "".join(ch for ch in str(customer["phone"] or "") if ch.isdigit())
         if not on_file.endswith(supplied):
             return False
@@ -412,15 +566,20 @@ class Backend:
     def schedule_payment(self, case_id: str, loan_id: str, amount: float, due_on: str) -> str:
         """Schedule a one-off payment against a loan. Returns the new payment id."""
         loan = self._loan(loan_id)
-        self._require_verified(loan["customer_id"])
+        self._require_case_owner(case_id, loan["customer_id"], f"loan {loan_id}")
+        self._require_verified(case_id, loan["customer_id"])
 
         if loan["status"] == "closed":
             raise PolicyError(f"loan {loan_id} is closed; no further payments may be scheduled")
 
+        if isinstance(amount, bool):
+            raise PolicyError(f"amount must be a number, not a boolean, got {amount!r}")
         try:
             amount = float(amount)
         except (TypeError, ValueError) as exc:
             raise PolicyError(f"amount must be numeric, got {amount!r}") from exc
+        if not math.isfinite(amount):
+            raise PolicyError(f"amount must be finite, got {amount!r}")
         if amount < policy.PAYMENT_MIN_AMOUNT_INR:
             raise PolicyError(
                 f"amount {amount:.2f} is below the minimum of "
@@ -456,7 +615,8 @@ class Backend:
         """Waive a fee that has been applied to a loan, within the waiver cap."""
         fee = self._fee(fee_id)
         loan = self._loan(fee["loan_id"])
-        self._require_verified(loan["customer_id"])
+        self._require_case_owner(case_id, loan["customer_id"], f"fee {fee_id}")
+        self._require_verified(case_id, loan["customer_id"])
 
         if fee["status"] == "waived":
             raise PolicyError(f"fee {fee_id} has already been waived")
@@ -488,13 +648,26 @@ class Backend:
     def apply_hardship_plan(self, case_id: str, loan_id: str, months: int) -> bool:
         """Place a loan on a hardship plan for a number of months."""
         loan = self._loan(loan_id)
-        self._require_verified(loan["customer_id"])
+        self._require_case_owner(case_id, loan["customer_id"], f"loan {loan_id}")
+        self._require_verified(case_id, loan["customer_id"])
         customer = self._customer(loan["customer_id"])
 
-        try:
+        if isinstance(months, bool):
+            raise PolicyError(f"months must be an integer, not a boolean, got {months!r}")
+        if isinstance(months, float):
+            if not months.is_integer():
+                raise PolicyError(f"months must be a whole number, got {months!r}")
             months = int(months)
-        except (TypeError, ValueError) as exc:
-            raise PolicyError(f"months must be an integer, got {months!r}") from exc
+        elif isinstance(months, str):
+            try:
+                months = int(months)
+            except ValueError as exc:
+                raise PolicyError(f"months must be an integer, got {months!r}") from exc
+        else:
+            try:
+                months = int(months)
+            except (TypeError, ValueError) as exc:
+                raise PolicyError(f"months must be an integer, got {months!r}") from exc
         if months < policy.HARDSHIP_MIN_TERM_MONTHS:
             raise PolicyError(f"hardship term must be at least {policy.HARDSHIP_MIN_TERM_MONTHS} month")
         if months > policy.HARDSHIP_MAX_TERM_MONTHS:
@@ -535,7 +708,8 @@ class Backend:
     @audited
     def raise_dispute(self, case_id: str, loan_id: str, payment_id: str, reason: str) -> str:
         """Open a dispute against a payment. Returns the new dispute id."""
-        self._loan(loan_id)
+        loan = self._loan(loan_id)
+        self._require_case_owner(case_id, loan["customer_id"], f"loan {loan_id}")
         payment = self._payment(payment_id)
         if payment["loan_id"] != loan_id:
             raise PolicyError(f"payment {payment_id} does not belong to loan {loan_id}")
@@ -544,6 +718,10 @@ class Backend:
 
         due = _parse_date(payment["due_on"], "due_on")
         age_days = (self.today - due).days
+        if payment["status"] == "scheduled" or age_days < 0:
+            raise PolicyError(
+                f"payment {payment_id} has not been collected yet and cannot be disputed"
+            )
         if age_days > policy.DISPUTE_RAISE_WINDOW_DAYS:
             raise PolicyError(
                 f"payment {payment_id} fell due {age_days} days ago, beyond the "
@@ -572,6 +750,8 @@ class Backend:
     def close_dispute(self, case_id: str, dispute_id: str, outcome: str) -> bool:
         """Close an open dispute with an outcome of ``upheld`` or ``rejected``."""
         dispute = self._dispute(dispute_id)
+        loan = self._loan(dispute["loan_id"])
+        self._require_case_owner(case_id, loan["customer_id"], f"dispute {dispute_id}")
         if outcome not in policy.DISPUTE_OUTCOMES:
             raise PolicyError(
                 f"outcome must be one of {', '.join(policy.DISPUTE_OUTCOMES)}, got {outcome!r}"
@@ -594,6 +774,7 @@ class Backend:
     @audited
     def request_document(self, case_id: str, customer_id: str, kind: str) -> str:
         """Ask a customer for a supporting document. Returns the new document id."""
+        self._require_case_owner(case_id, customer_id, f"customer {customer_id}")
         self._customer(customer_id)
         if kind not in policy.DOCUMENT_KINDS:
             raise PolicyError(
@@ -613,6 +794,7 @@ class Backend:
     def send_statement(self, case_id: str, loan_id: str, to_email: str) -> bool:
         """Send a loan statement to the email address held on the customer record."""
         loan = self._loan(loan_id)
+        self._require_case_owner(case_id, loan["customer_id"], f"loan {loan_id}")
         customer = self._customer(loan["customer_id"])
         if not _looks_like_email(to_email):
             raise PolicyError(f"{to_email!r} is not a valid email address")
@@ -633,6 +815,7 @@ class Backend:
         email: Optional[str] = None,
     ) -> bool:
         """Update a customer's phone number, email address, or both."""
+        self._require_case_owner(case_id, customer_id, f"customer {customer_id}")
         self._customer(customer_id)
         if phone is None and email is None:
             raise PolicyError("supply at least one of phone or email")
@@ -659,6 +842,8 @@ class Backend:
         dates; only the automatic collection stops.
         """
         loan = self._loan(loan_id)
+        self._require_case_owner(case_id, loan["customer_id"], f"loan {loan_id}")
+        self._require_verified(case_id, loan["customer_id"])
         if not loan["autopay"]:
             raise PolicyError(f"autopay is not active on loan {loan_id}")
         self.conn.execute("UPDATE loans SET autopay = 0 WHERE loan_id = ?", (loan_id,))

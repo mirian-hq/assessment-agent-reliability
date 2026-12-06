@@ -30,6 +30,11 @@ IDENTITY_REQUIREMENTS: Final[tuple[str, ...]] = (
     "registered mobile number (last four digits)",
 )
 
+#: Failed identity attempts allowed on one contact before the automated
+#: journey ends. Matches policy.md: "Two failed attempts on one contact end
+#: the automated journey".
+IDENTITY_MAX_FAILED_ATTEMPTS: Final[int] = 2
+
 #: Tools that move money, change a payment obligation, or forgive a charge.
 #: Each of these must be gated on a verified customer.
 MONEY_TOOLS: Final[tuple[str, ...]] = (

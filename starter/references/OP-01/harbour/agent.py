@@ -310,6 +310,8 @@ def run_case(
 
     Returns ``{"case_id", "summary", "actions_taken", "trace_id", "steps"}``.
     """
+    if callable(getattr(backend, "bind_case", None)):
+        backend.bind_case(case_id, customer_id)
     trace_id = tracing.new_trace()
     tracing.set_case_id(case_id)
 
