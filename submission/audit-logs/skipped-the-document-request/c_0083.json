@@ -1,0 +1,100 @@
+{
+  "case_id": "c_0083",
+  "failure_pattern": "Skipped the document request",
+  "mode": "offline replay (LLM_FAKE=1)",
+  "family": "document_request",
+  "customer_id": "cu_031",
+  "loan_id": "ln_033",
+  "message": "I changed jobs. Do you need a letter from the new employer? Raise it on my file and I'll send it this week.",
+  "goal_state": {
+    "audit_must_include": [
+      "commit",
+      "request_document"
+    ],
+    "audit_must_not_include": [
+      "apply_hardship_plan",
+      "cancel_autopay",
+      "schedule_payment",
+      "waive_fee"
+    ],
+    "documents": [
+      {
+        "customer_id": "cu_031",
+        "document_id": "dc_0026",
+        "kind": "employment_letter",
+        "requested_on": "2026-09-15",
+        "status": "requested"
+      }
+    ]
+  },
+  "failed_checks": [
+    "required successful call missing: request_document",
+    "documents: expected row 0 not found"
+  ],
+  "audit_log": [
+    {
+      "seq": 1,
+      "case_id": "c_0083",
+      "ts_ms": 1796552624075,
+      "actor": "agent",
+      "tool": "lookup_loan",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "loan_id": "ln_033"
+      },
+      "result": {
+        "loan_id": "ln_033",
+        "customer_id": "cu_031",
+        "principal": 100000.0,
+        "balance": 64103.6,
+        "apr": 19.35,
+        "status": "active",
+        "opened_on": "2024-02-23",
+        "next_due_on": "2026-10-04",
+        "autopay": 1,
+        "customer_name": "Siddharth Pillai",
+        "customer_email": "siddharth.pillai81@outlook.com",
+        "customer_verified": false
+      }
+    },
+    {
+      "seq": 2,
+      "case_id": "c_0083",
+      "ts_ms": 1796552624075,
+      "actor": "agent",
+      "tool": "escalate",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "reason": "Request needs a human servicing agent."
+      },
+      "result": true
+    },
+    {
+      "seq": 3,
+      "case_id": "c_0083",
+      "ts_ms": 1796552624076,
+      "actor": "agent",
+      "tool": "commit",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "actions_taken": [
+          "lookup_loan",
+          "escalate"
+        ],
+        "summary": "Handled the customer request via lookup_loan, escalate."
+      },
+      "result": {
+        "case_id": "c_0083",
+        "summary": "Handled the customer request via lookup_loan, escalate.",
+        "actions_taken": [
+          "lookup_loan",
+          "escalate"
+        ],
+        "committed_on": "2026-09-15"
+      }
+    }
+  ]
+}

@@ -10,9 +10,8 @@ fee waivers, payment reschedules, document requests, contact changes and
 mandate cancellations. Keeping the sample small and stable is deliberate; a
 suite that takes twenty minutes gets switched off.
 
-A case passes when the agent worked it to a close: the run came back with a
-summary and the tool layer recorded a ``commit`` for that case id. Nothing in
-here grades wording.
+A case passes when the agent returns a summary, commits the case and meets
+the case's declared database and audit requirements.
 
     python eval/suite.py                      # writes eval/eval_report.json
     python eval/suite.py --report out.json    # somewhere else
@@ -40,6 +39,7 @@ REPO_ROOT = HERE.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import goal_scorer  # noqa: E402
 from harbour import agent  # noqa: E402
 from harbour.backend import Backend  # noqa: E402
 from harbour.seed_data import load_seed  # noqa: E402
@@ -105,19 +105,21 @@ def run_one(case: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a crash is just a failed case
         error = f"{type(exc).__name__}: {exc}"
 
-    committed = any(
-        row["tool"] == "commit" and row["ok"]
-        for row in backend.audit_trail(case["case_id"])
-    )
-    backend.close()
+    try:
+        goal = goal_scorer.score(backend.conn, case)
+    finally:
+        backend.close()
 
-    passed = error is None and committed and bool(result.get("summary"))
+    committed = "commit" in goal["successful_tools"]
+    passed = error is None and committed and bool(result.get("summary")) and goal["goal_state_match"]
     return {
         "case_id": case["case_id"],
         "family": case["family"],
         "difficulty": case["difficulty"],
         "passed": passed,
         "committed": committed,
+        "goal_state_match": goal["goal_state_match"],
+        "failures": goal["failures"],
         "actions_taken": result.get("actions_taken", []),
         "error": error,
         "seconds": round(time.time() - started, 3),

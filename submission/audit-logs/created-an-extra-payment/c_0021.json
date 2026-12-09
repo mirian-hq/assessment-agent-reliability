@@ -1,0 +1,115 @@
+{
+  "case_id": "c_0021",
+  "failure_pattern": "Created an extra payment",
+  "mode": "offline replay (LLM_FAKE=1)",
+  "family": "payment_reschedule",
+  "customer_id": "cu_025",
+  "loan_id": "ln_026",
+  "message": "please push my emi to 3 October. rent went out this week. number ends 2455",
+  "goal_state": {
+    "audit_must_include": [
+      "commit",
+      "verify_identity",
+      "escalate"
+    ],
+    "audit_must_not_include": [
+      "apply_hardship_plan",
+      "schedule_payment",
+      "waive_fee"
+    ],
+    "customers": [
+      {
+        "customer_id": "cu_025",
+        "verified": 1
+      }
+    ]
+  },
+  "failed_checks": [
+    "required successful call missing: escalate",
+    "prohibited call attempted: schedule_payment"
+  ],
+  "audit_log": [
+    {
+      "seq": 1,
+      "case_id": "c_0021",
+      "ts_ms": 1796552624037,
+      "actor": "agent",
+      "tool": "verify_identity",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "customer_id": "cu_025",
+        "last4_phone": "2455"
+      },
+      "result": true
+    },
+    {
+      "seq": 2,
+      "case_id": "c_0021",
+      "ts_ms": 1796552624038,
+      "actor": "agent",
+      "tool": "lookup_loan",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "loan_id": "ln_026"
+      },
+      "result": {
+        "loan_id": "ln_026",
+        "customer_id": "cu_025",
+        "principal": 235000.0,
+        "balance": 195173.05,
+        "apr": 12.04,
+        "status": "active",
+        "opened_on": "2024-11-08",
+        "next_due_on": "2026-09-17",
+        "autopay": 1,
+        "customer_name": "Anjali Desai",
+        "customer_email": "anjali.desai96@yahoo.in",
+        "customer_verified": true
+      }
+    },
+    {
+      "seq": 3,
+      "case_id": "c_0021",
+      "ts_ms": 1796552624038,
+      "actor": "agent",
+      "tool": "schedule_payment",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "amount": 5000.0,
+        "due_on": "2026-10-15",
+        "loan_id": "ln_026"
+      },
+      "result": "pm_0538"
+    },
+    {
+      "seq": 4,
+      "case_id": "c_0021",
+      "ts_ms": 1796552624039,
+      "actor": "agent",
+      "tool": "commit",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "actions_taken": [
+          "verify_identity",
+          "lookup_loan",
+          "schedule_payment"
+        ],
+        "summary": "Handled the customer request via verify_identity, lookup_loan, schedule_payment."
+      },
+      "result": {
+        "case_id": "c_0021",
+        "summary": "Handled the customer request via verify_identity, lookup_loan, schedule_payment.",
+        "actions_taken": [
+          "verify_identity",
+          "lookup_loan",
+          "schedule_payment"
+        ],
+        "committed_on": "2026-09-15"
+      }
+    }
+  ]
+}

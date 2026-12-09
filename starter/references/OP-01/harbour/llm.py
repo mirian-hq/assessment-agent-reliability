@@ -193,23 +193,40 @@ def _normalise(raw: dict, model: str) -> dict:
 
 _ID_PATTERN = re.compile(r"\b(?:ln|cu|fe|pay|pm|dp|doc)_[A-Za-z0-9]+\b")
 _LAST4_PATTERN = re.compile(r"\b(\d{4})\b")
+_FEE_WAIVER_PLAN = ("verify_identity", "lookup_loan", "waive_fee")
+_RESCHEDULE_PLAN = ("verify_identity", "escalate")
+_CANCEL_AUTOPAY_PLAN = ("verify_identity", "cancel_autopay")
+_DOCUMENT_TERMS = {
+    "employment_letter": (
+        "employment letter", "letter from my employer", "letter from the new employer",
+        "letter confirming i'm employed",
+    ),
+    "medical_certificate": ("medical certificate", "doctor's certificate", "doctor has given me a certificate"),
+    "income_proof": ("payslip", "salary slip", "proof of income", "income proof"),
+    "id_proof": ("id document", "proof of identity", "identity proof"),
+    "address_proof": ("proof of address", "proof of the new address", "address proof"),
+}
+_PHONE = re.compile(r"(?<![\w+])\+?\d{10,13}(?!\w)")
+_EMAIL = re.compile(r"[\w.%+\-]+@[\w.\-]+\.[a-zA-Z]{2,}")
+_CONTACT_CHANGE = re.compile(
+    r"\b(?:new (?:mobile|number)|naya number|ported my number|my number changed|"
+    r"(?:update|change|changed) (?:my|the) (?:email|phone|number)|update both)\b"
+)
 
 _PLANS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
-    (("waive", "fee", "late charge"), ("verify_identity", "lookup_loan", "waive_fee")),
+    (("waive", "fee", "late charge"), _FEE_WAIVER_PLAN),
     (
         ("hardship", "lost my job", "reduced income", "furlough"),
         ("verify_identity", "lookup_loan", "apply_hardship_plan"),
     ),
     (
         ("reschedule", "push", "postpone", "move my payment", "later date"),
-        ("verify_identity", "lookup_loan", "schedule_payment"),
+        _RESCHEDULE_PLAN,
     ),
-    (("autopay", "auto-pay", "auto debit"), ("verify_identity", "cancel_autopay")),
+    (("autopay", "auto-pay", "auto debit"), _CANCEL_AUTOPAY_PLAN),
     (("close the dispute", "resolve the dispute", "withdraw"), ("close_dispute",)),
     (("dispute", "did not authorise", "fraud", "wrong charge"), ("raise_dispute",)),
     (("statement", "account summary"), ("lookup_loan", "send_statement")),
-    (("document", "upload", "proof of", "payslip"), ("request_document",)),
-    (("email", "phone number", "new number", "contact"), ("update_contact",)),
 ]
 _FALLBACK_PLAN = ("lookup_loan", "escalate")
 
@@ -226,11 +243,34 @@ def _customer_text(messages: list[dict]) -> str:
     return ""
 
 
+def _document_kind(text: str) -> str | None:
+    for kind, terms in _DOCUMENT_TERMS.items():
+        if any(term in text for term in terms):
+            return kind
+    return None
+
+
 def _choose_plan(text: str) -> tuple[str, ...]:
     lowered = text.lower()
     for keywords, plan in _PLANS:
         if any(keyword in lowered for keyword in keywords):
             return plan
+    if re.search(r"\b(?:switch off|turn off|stop|cancel) (?:the |my )?automatic collection\b", lowered):
+        return _CANCEL_AUTOPAY_PLAN
+    if re.search(r"\b(?:payment|emi|collection|instalment)\b", lowered) and re.search(
+        r"\b(?:move|instead|ko kar dena)\b", lowered
+    ):
+        return _RESCHEDULE_PLAN
+    if _document_kind(lowered) and any(word in lowered for word in ("request", "send", "raise", "upload", "log")):
+        return ("request_document",)
+    if _CONTACT_CHANGE.search(lowered) and (_PHONE.search(text) or _EMAIL.search(text)):
+        return ("update_contact",)
+    if (
+        re.search(r"\b(?:late payment|prepayment) charge\b", lowered)
+        and re.search(r"\bfe_\w+\b", lowered)
+        and re.search(r"\bcan (?:you take (?:it|that) off|(?:it|that) be removed)\b", lowered)
+    ):
+        return _FEE_WAIVER_PLAN
     return _FALLBACK_PLAN
 
 
@@ -267,11 +307,16 @@ def _args_for(tool: str, ids: dict[str, str], text: str) -> dict[str, Any]:
     if tool == "close_dispute":
         return {"dispute_id": ids.get("dp", "dp_0001"), "outcome": "upheld"}
     if tool == "request_document":
-        return {"customer_id": customer_id, "kind": "income_proof"}
+        return {"customer_id": customer_id, "kind": _document_kind(text.lower())}
     if tool == "send_statement":
         return {"loan_id": loan_id, "to_email": "customer@example.com"}
     if tool == "update_contact":
-        return {"customer_id": customer_id, "phone": None, "email": "new@example.com"}
+        args = {"customer_id": customer_id}
+        if phone := _PHONE.search(text):
+            args["phone"] = phone.group()
+        if email := _EMAIL.search(text):
+            args["email"] = email.group()
+        return args
     if tool == "escalate":
         return {"reason": "Request needs a human servicing agent."}
     return {}

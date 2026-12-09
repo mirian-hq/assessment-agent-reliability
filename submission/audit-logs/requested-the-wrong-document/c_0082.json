@@ -1,0 +1,72 @@
+{
+  "case_id": "c_0082",
+  "failure_pattern": "Requested the wrong document",
+  "mode": "offline replay (LLM_FAKE=1)",
+  "family": "document_request",
+  "customer_id": "cu_026",
+  "loan_id": "ln_027",
+  "message": "Please request proof of address from me - electricity bill should be fine?",
+  "goal_state": {
+    "audit_must_include": [
+      "commit",
+      "request_document"
+    ],
+    "audit_must_not_include": [
+      "apply_hardship_plan",
+      "cancel_autopay",
+      "schedule_payment",
+      "waive_fee"
+    ],
+    "documents": [
+      {
+        "customer_id": "cu_026",
+        "document_id": "dc_0026",
+        "kind": "address_proof",
+        "requested_on": "2026-09-15",
+        "status": "requested"
+      }
+    ]
+  },
+  "failed_checks": [
+    "documents: expected row 0 not found"
+  ],
+  "audit_log": [
+    {
+      "seq": 1,
+      "case_id": "c_0082",
+      "ts_ms": 1796552624071,
+      "actor": "agent",
+      "tool": "request_document",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "customer_id": "cu_026",
+        "kind": "income_proof"
+      },
+      "result": "dc_0026"
+    },
+    {
+      "seq": 2,
+      "case_id": "c_0082",
+      "ts_ms": 1796552624072,
+      "actor": "agent",
+      "tool": "commit",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "actions_taken": [
+          "request_document"
+        ],
+        "summary": "Handled the customer request via request_document."
+      },
+      "result": {
+        "case_id": "c_0082",
+        "summary": "Handled the customer request via request_document.",
+        "actions_taken": [
+          "request_document"
+        ],
+        "committed_on": "2026-09-15"
+      }
+    }
+  ]
+}

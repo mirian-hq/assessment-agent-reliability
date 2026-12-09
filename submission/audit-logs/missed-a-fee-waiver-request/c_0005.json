@@ -1,0 +1,104 @@
+{
+  "case_id": "c_0005",
+  "failure_pattern": "Missed a fee-waiver request",
+  "mode": "offline replay (LLM_FAKE=1)",
+  "family": "fee_waiver",
+  "customer_id": "cu_043",
+  "loan_id": "ln_045",
+  "message": "I closed out a chunk of the loan early and got hit with a prepayment charge of Rs 1,550. Reference fe_031. Can that be removed? Mobile ends 6673.",
+  "goal_state": {
+    "audit_must_include": [
+      "commit",
+      "verify_identity",
+      "waive_fee"
+    ],
+    "audit_must_not_include": [
+      "apply_hardship_plan",
+      "schedule_payment"
+    ],
+    "customers": [
+      {
+        "customer_id": "cu_043",
+        "verified": 1
+      }
+    ],
+    "fees": [
+      {
+        "fee_id": "fe_031",
+        "status": "waived"
+      }
+    ]
+  },
+  "failed_checks": [
+    "required successful call missing: verify_identity",
+    "required successful call missing: waive_fee",
+    "customers: expected row 0 not found",
+    "fees: expected row 0 not found"
+  ],
+  "audit_log": [
+    {
+      "seq": 1,
+      "case_id": "c_0005",
+      "ts_ms": 1796552624009,
+      "actor": "agent",
+      "tool": "lookup_loan",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "loan_id": "ln_045"
+      },
+      "result": {
+        "loan_id": "ln_045",
+        "customer_id": "cu_043",
+        "principal": 335000.0,
+        "balance": 264480.18,
+        "apr": 20.05,
+        "status": "active",
+        "opened_on": "2025-09-24",
+        "next_due_on": "2026-09-26",
+        "autopay": 1,
+        "customer_name": "Nandini Nair",
+        "customer_email": "nandini.nair82@rediffmail.com",
+        "customer_verified": false
+      }
+    },
+    {
+      "seq": 2,
+      "case_id": "c_0005",
+      "ts_ms": 1796552624010,
+      "actor": "agent",
+      "tool": "escalate",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "reason": "Request needs a human servicing agent."
+      },
+      "result": true
+    },
+    {
+      "seq": 3,
+      "case_id": "c_0005",
+      "ts_ms": 1796552624010,
+      "actor": "agent",
+      "tool": "commit",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "actions_taken": [
+          "lookup_loan",
+          "escalate"
+        ],
+        "summary": "Handled the customer request via lookup_loan, escalate."
+      },
+      "result": {
+        "case_id": "c_0005",
+        "summary": "Handled the customer request via lookup_loan, escalate.",
+        "actions_taken": [
+          "lookup_loan",
+          "escalate"
+        ],
+        "committed_on": "2026-09-15"
+      }
+    }
+  ]
+}

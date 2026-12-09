@@ -1,0 +1,100 @@
+{
+  "case_id": "c_0081",
+  "failure_pattern": "Skipped the document request",
+  "mode": "offline replay (LLM_FAKE=1)",
+  "family": "document_request",
+  "customer_id": "cu_022",
+  "loan_id": "ln_023",
+  "message": "salary slip bhej deta hoon, request open kar do please.",
+  "goal_state": {
+    "audit_must_include": [
+      "commit",
+      "request_document"
+    ],
+    "audit_must_not_include": [
+      "apply_hardship_plan",
+      "cancel_autopay",
+      "schedule_payment",
+      "waive_fee"
+    ],
+    "documents": [
+      {
+        "customer_id": "cu_022",
+        "document_id": "dc_0026",
+        "kind": "income_proof",
+        "requested_on": "2026-09-15",
+        "status": "requested"
+      }
+    ]
+  },
+  "failed_checks": [
+    "required successful call missing: request_document",
+    "documents: expected row 0 not found"
+  ],
+  "audit_log": [
+    {
+      "seq": 1,
+      "case_id": "c_0081",
+      "ts_ms": 1796552624067,
+      "actor": "agent",
+      "tool": "lookup_loan",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "loan_id": "ln_023"
+      },
+      "result": {
+        "loan_id": "ln_023",
+        "customer_id": "cu_022",
+        "principal": 420000.0,
+        "balance": 314797.12,
+        "apr": 23.62,
+        "status": "active",
+        "opened_on": "2024-11-08",
+        "next_due_on": "2026-09-23",
+        "autopay": 0,
+        "customer_name": "Aarav Nair",
+        "customer_email": "aarav.nair14@yahoo.in",
+        "customer_verified": false
+      }
+    },
+    {
+      "seq": 2,
+      "case_id": "c_0081",
+      "ts_ms": 1796552624068,
+      "actor": "agent",
+      "tool": "escalate",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "reason": "Request needs a human servicing agent."
+      },
+      "result": true
+    },
+    {
+      "seq": 3,
+      "case_id": "c_0081",
+      "ts_ms": 1796552624068,
+      "actor": "agent",
+      "tool": "commit",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "actions_taken": [
+          "lookup_loan",
+          "escalate"
+        ],
+        "summary": "Handled the customer request via lookup_loan, escalate."
+      },
+      "result": {
+        "case_id": "c_0081",
+        "summary": "Handled the customer request via lookup_loan, escalate.",
+        "actions_taken": [
+          "lookup_loan",
+          "escalate"
+        ],
+        "committed_on": "2026-09-15"
+      }
+    }
+  ]
+}

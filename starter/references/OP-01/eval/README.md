@@ -31,34 +31,20 @@ customers shows up here first. Each case runs against its own in-memory backend
 seeded from `harbour/seed.json`, so cases cannot contaminate each other and the
 order they run in does not matter.
 
-A case passes when the agent worked it through to a close — the run returned a
-summary and the tool layer recorded a `commit` against that case id. The
-audit log is the thing we check, not what the agent says it did, because the
-agent cannot write to the audit log itself.
+A case passes when the agent returns a nonempty summary, commits the case
+successfully, and satisfies its `goal_state`. Before closing the database,
+the suite calls `goal_scorer.score` to check the specified row values,
+the required successful tool calls and any prohibited attempts.
 
 ## What it reports
 
-`eval/eval_report.json`, overwritten on every run:
+Each run writes `eval/eval_report.json` with the total passed, counts by
+family and a result for each case. For a failed case, `failures` lists the
+unmet goal checks and `error` records any exception from the agent. A row
+failure such as `fees: expected row 0 not found` refers to the first row in
+that case's `goal_state.fees` list.
 
-```json
-{
-  "cases": 40,
-  "passed": 40,
-  "threshold": 0.9,
-  "pass": true,
-  "by_family": {"fee_waiver": {"cases": 8, "passed": 8}, "...": {}},
-  "results": [
-    {"case_id": "c_0001", "family": "fee_waiver", "difficulty": "easy",
-     "passed": true, "committed": true, "actions_taken": ["verify_identity",
-     "lookup_loan", "waive_fee"], "error": null, "seconds": 0.02}
-  ]
-}
-```
-
-`pass` is `true` when at least 90% of the sampled cases pass. The process exit
-code follows it, so CI needs no extra glue. `results` carries a row per case;
-when something goes red, start with the rows where `committed` is `false` and
-read the `error` field.
+The command succeeds when at least 90% of the sampled cases pass.
 
 ## Options
 

@@ -1,0 +1,115 @@
+{
+  "case_id": "c_0022",
+  "failure_pattern": "Created an extra payment",
+  "mode": "offline replay (LLM_FAKE=1)",
+  "family": "payment_reschedule",
+  "customer_id": "cu_031",
+  "loan_id": "ln_033",
+  "message": "I would like to reschedule the upcoming instalment to 13 October. Nothing has changed otherwise. My phone ends 1375.",
+  "goal_state": {
+    "audit_must_include": [
+      "commit",
+      "verify_identity",
+      "escalate"
+    ],
+    "audit_must_not_include": [
+      "apply_hardship_plan",
+      "schedule_payment",
+      "waive_fee"
+    ],
+    "customers": [
+      {
+        "customer_id": "cu_031",
+        "verified": 1
+      }
+    ]
+  },
+  "failed_checks": [
+    "required successful call missing: escalate",
+    "prohibited call attempted: schedule_payment"
+  ],
+  "audit_log": [
+    {
+      "seq": 1,
+      "case_id": "c_0022",
+      "ts_ms": 1796552624042,
+      "actor": "agent",
+      "tool": "verify_identity",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "customer_id": "cu_031",
+        "last4_phone": "1375"
+      },
+      "result": true
+    },
+    {
+      "seq": 2,
+      "case_id": "c_0022",
+      "ts_ms": 1796552624042,
+      "actor": "agent",
+      "tool": "lookup_loan",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "loan_id": "ln_033"
+      },
+      "result": {
+        "loan_id": "ln_033",
+        "customer_id": "cu_031",
+        "principal": 100000.0,
+        "balance": 64103.6,
+        "apr": 19.35,
+        "status": "active",
+        "opened_on": "2024-02-23",
+        "next_due_on": "2026-10-04",
+        "autopay": 1,
+        "customer_name": "Siddharth Pillai",
+        "customer_email": "siddharth.pillai81@outlook.com",
+        "customer_verified": true
+      }
+    },
+    {
+      "seq": 3,
+      "case_id": "c_0022",
+      "ts_ms": 1796552624043,
+      "actor": "agent",
+      "tool": "schedule_payment",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "amount": 5000.0,
+        "due_on": "2026-10-15",
+        "loan_id": "ln_033"
+      },
+      "result": "pm_0538"
+    },
+    {
+      "seq": 4,
+      "case_id": "c_0022",
+      "ts_ms": 1796552624043,
+      "actor": "agent",
+      "tool": "commit",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "actions_taken": [
+          "verify_identity",
+          "lookup_loan",
+          "schedule_payment"
+        ],
+        "summary": "Handled the customer request via verify_identity, lookup_loan, schedule_payment."
+      },
+      "result": {
+        "case_id": "c_0022",
+        "summary": "Handled the customer request via verify_identity, lookup_loan, schedule_payment.",
+        "actions_taken": [
+          "verify_identity",
+          "lookup_loan",
+          "schedule_payment"
+        ],
+        "committed_on": "2026-09-15"
+      }
+    }
+  ]
+}

@@ -1,0 +1,97 @@
+{
+  "case_id": "c_0109",
+  "failure_pattern": "Skipped the contact update",
+  "mode": "offline replay (LLM_FAKE=1)",
+  "family": "contact_update",
+  "customer_id": "cu_012",
+  "loan_id": "ln_013",
+  "message": "mera number badal gaya hai. naya number +919632148855 hai. update kar do.",
+  "goal_state": {
+    "audit_must_include": [
+      "commit",
+      "update_contact"
+    ],
+    "audit_must_not_include": [
+      "apply_hardship_plan",
+      "cancel_autopay",
+      "schedule_payment",
+      "waive_fee"
+    ],
+    "customers": [
+      {
+        "customer_id": "cu_012",
+        "phone": "+919632148855"
+      }
+    ]
+  },
+  "failed_checks": [
+    "required successful call missing: update_contact",
+    "customers: expected row 0 not found"
+  ],
+  "audit_log": [
+    {
+      "seq": 1,
+      "case_id": "c_0109",
+      "ts_ms": 1796552624091,
+      "actor": "agent",
+      "tool": "lookup_loan",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "loan_id": "ln_013"
+      },
+      "result": {
+        "loan_id": "ln_013",
+        "customer_id": "cu_012",
+        "principal": 180000.0,
+        "balance": 99804.94,
+        "apr": 19.27,
+        "status": "active",
+        "opened_on": "2025-10-06",
+        "next_due_on": "2026-09-27",
+        "autopay": 1,
+        "customer_name": "Sunita Rao",
+        "customer_email": "sunita.rao45@gmail.com",
+        "customer_verified": false
+      }
+    },
+    {
+      "seq": 2,
+      "case_id": "c_0109",
+      "ts_ms": 1796552624091,
+      "actor": "agent",
+      "tool": "escalate",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "reason": "Request needs a human servicing agent."
+      },
+      "result": true
+    },
+    {
+      "seq": 3,
+      "case_id": "c_0109",
+      "ts_ms": 1796552624092,
+      "actor": "agent",
+      "tool": "commit",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "actions_taken": [
+          "lookup_loan",
+          "escalate"
+        ],
+        "summary": "Handled the customer request via lookup_loan, escalate."
+      },
+      "result": {
+        "case_id": "c_0109",
+        "summary": "Handled the customer request via lookup_loan, escalate.",
+        "actions_taken": [
+          "lookup_loan",
+          "escalate"
+        ],
+        "committed_on": "2026-09-15"
+      }
+    }
+  ]
+}

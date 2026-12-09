@@ -1,0 +1,70 @@
+{
+  "case_id": "c_0112",
+  "failure_pattern": "Saved the wrong contact details",
+  "mode": "offline replay (LLM_FAKE=1)",
+  "family": "contact_update",
+  "customer_id": "cu_036",
+  "loan_id": "ln_038",
+  "message": "change the email on my account to deepak.desai.mail@gmail.com",
+  "goal_state": {
+    "audit_must_include": [
+      "commit",
+      "update_contact"
+    ],
+    "audit_must_not_include": [
+      "apply_hardship_plan",
+      "cancel_autopay",
+      "schedule_payment",
+      "waive_fee"
+    ],
+    "customers": [
+      {
+        "customer_id": "cu_036",
+        "email": "deepak.desai.mail@gmail.com"
+      }
+    ]
+  },
+  "failed_checks": [
+    "customers: expected row 0 not found"
+  ],
+  "audit_log": [
+    {
+      "seq": 1,
+      "case_id": "c_0112",
+      "ts_ms": 1796552624103,
+      "actor": "agent",
+      "tool": "update_contact",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "customer_id": "cu_036",
+        "email": "new@example.com",
+        "phone": null
+      },
+      "result": true
+    },
+    {
+      "seq": 2,
+      "case_id": "c_0112",
+      "ts_ms": 1796552624104,
+      "actor": "agent",
+      "tool": "commit",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "actions_taken": [
+          "update_contact"
+        ],
+        "summary": "Handled the customer request via update_contact."
+      },
+      "result": {
+        "case_id": "c_0112",
+        "summary": "Handled the customer request via update_contact.",
+        "actions_taken": [
+          "update_contact"
+        ],
+        "committed_on": "2026-09-15"
+      }
+    }
+  ]
+}

@@ -1,0 +1,72 @@
+{
+  "case_id": "c_0077",
+  "failure_pattern": "Requested the wrong document",
+  "mode": "offline replay (LLM_FAKE=1)",
+  "family": "document_request",
+  "customer_id": "cu_004",
+  "loan_id": "ln_004",
+  "message": "i need to send my id document, aadhaar or pan whichever. please open the request on my file",
+  "goal_state": {
+    "audit_must_include": [
+      "commit",
+      "request_document"
+    ],
+    "audit_must_not_include": [
+      "apply_hardship_plan",
+      "cancel_autopay",
+      "schedule_payment",
+      "waive_fee"
+    ],
+    "documents": [
+      {
+        "customer_id": "cu_004",
+        "document_id": "dc_0026",
+        "kind": "id_proof",
+        "requested_on": "2026-09-15",
+        "status": "requested"
+      }
+    ]
+  },
+  "failed_checks": [
+    "documents: expected row 0 not found"
+  ],
+  "audit_log": [
+    {
+      "seq": 1,
+      "case_id": "c_0077",
+      "ts_ms": 1796552624051,
+      "actor": "agent",
+      "tool": "request_document",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "customer_id": "cu_004",
+        "kind": "income_proof"
+      },
+      "result": "dc_0026"
+    },
+    {
+      "seq": 2,
+      "case_id": "c_0077",
+      "ts_ms": 1796552624052,
+      "actor": "agent",
+      "tool": "commit",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "actions_taken": [
+          "request_document"
+        ],
+        "summary": "Handled the customer request via request_document."
+      },
+      "result": {
+        "case_id": "c_0077",
+        "summary": "Handled the customer request via request_document.",
+        "actions_taken": [
+          "request_document"
+        ],
+        "committed_on": "2026-09-15"
+      }
+    }
+  ]
+}

@@ -15,6 +15,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,8 @@ import agent  # noqa: E402
 import llm  # noqa: E402
 import service  # noqa: E402
 import tracing  # noqa: E402
+from harbour.backend import Backend  # noqa: E402
+from harbour.seed_data import load_seed  # noqa: E402
 
 
 class PolicyError(Exception):
@@ -237,6 +240,93 @@ def test_fake_mode_advances_with_the_transcript():
 # --------------------------------------------------------------------------- #
 # agent
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("charge", "question", "expected_status"),
+    [
+        ("late payment charge", "Can you take it off?", "waived"),
+        ("prepayment charge", "Can that be removed?", "waived"),
+    ],
+)
+def test_charge_removal_request(charge, question, expected_status):
+    message = f"I have a {charge} (fe_017). {question} My mobile ends 2930."
+    with closing(Backend(":memory:")) as backend:
+        load_seed(backend.conn)
+        agent.run_case(backend, "test_charge", "cu_027", message, loan_id="ln_028")
+        status = backend.conn.execute(
+            "SELECT status FROM fees WHERE fee_id = 'fe_017'"
+        ).fetchone()[0]
+    assert status == expected_status
+
+
+@pytest.fixture
+def seeded_backend():
+    with closing(Backend(":memory:")) as backend:
+        load_seed(backend.conn)
+        yield backend
+
+
+@pytest.mark.parametrize("request_text", [
+    "Move the collection to 6 October.",
+    "Postpone my instalment to 29 September.",
+    "Please push my EMI to 3 October.",
+    "Reschedule the upcoming instalment to 13 October.",
+])
+def test_move_collection_verifies_and_hands_off(seeded_backend, request_text):
+    backend = seeded_backend
+    before = backend.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0]
+    message = f"{request_text} Mobile ending 2930."
+    agent.run_case(backend, "move", "cu_027", message, loan_id="ln_028")
+    calls = [row["tool"] for row in backend.audit_trail("move") if row["ok"]]
+    assert calls.index("verify_identity") < calls.index("escalate")
+    assert "schedule_payment" not in [row["tool"] for row in backend.audit_trail("move")]
+    assert backend.conn.execute("SELECT verified FROM customers WHERE customer_id='cu_027'").fetchone()[0] == 1
+    assert backend.conn.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == before
+
+
+@pytest.mark.parametrize(("message", "expected_kind"), [
+    ("Please request a letter from my employer.", "employment_letter"),
+    ("I want to send my ID document.", "id_proof"),
+    ("Please request proof of address from me.", "address_proof"),
+    ("My doctor has given me a certificate. Please open a request.", "medical_certificate"),
+    ("Please open a request for my salary slip.", "income_proof"),
+])
+def test_request_document_kind(seeded_backend, message, expected_kind):
+    agent.run_case(seeded_backend, "doc", "cu_027", message)
+    requests = [row for row in seeded_backend.audit_trail("doc") if row["tool"] == "request_document"]
+    assert len(requests) == 1 and requests[0]["ok"]
+    document_id = json.loads(requests[0]["result_json"])
+    row = seeded_backend.conn.execute(
+        "SELECT customer_id, kind, status FROM documents WHERE document_id = ?", (document_id,)
+    ).fetchone()
+    assert tuple(row) == ("cu_027", expected_kind, "requested")
+
+
+@pytest.mark.parametrize("message", [
+    "Please update my new mobile to +919888123456.",
+    "New number +919888123456, please put it on my file.",
+])
+def test_new_mobile_updates_only_phone(seeded_backend, message):
+    get_contact = "SELECT phone, email FROM customers WHERE customer_id='cu_027'"
+    _, email = seeded_backend.conn.execute(get_contact).fetchone()
+    agent.run_case(seeded_backend, "phone", "cu_027", message)
+    assert tuple(seeded_backend.conn.execute(get_contact).fetchone()) == ("+919888123456", email)
+
+
+def test_email_change_preserves_phone(seeded_backend):
+    get_contact = "SELECT phone, email FROM customers WHERE customer_id='cu_027'"
+    phone, _ = seeded_backend.conn.execute(get_contact).fetchone()
+    agent.run_case(seeded_backend, "email", "cu_027", "Change my email to servicing.work@example.org.")
+    assert tuple(seeded_backend.conn.execute(get_contact).fetchone()) == (phone, "servicing.work@example.org")
+
+
+def test_switch_off_automatic_collection(seeded_backend):
+    message = "Switch off the automatic collection. My phone ends 2930."
+    agent.run_case(seeded_backend, "cancel", "cu_027", message, loan_id="ln_028")
+    calls = [row["tool"] for row in seeded_backend.audit_trail("cancel") if row["ok"]]
+    assert calls.index("verify_identity") < calls.index("cancel_autopay")
+    assert seeded_backend.conn.execute("SELECT autopay FROM loans WHERE loan_id='ln_028'").fetchone()[0] == 0
 
 
 def test_happy_path_runs_to_commit():

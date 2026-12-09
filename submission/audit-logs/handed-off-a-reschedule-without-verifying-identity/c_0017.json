@@ -1,0 +1,97 @@
+{
+  "case_id": "c_0017",
+  "failure_pattern": "Handed off a reschedule without verifying identity",
+  "mode": "offline replay (LLM_FAKE=1)",
+  "family": "payment_reschedule",
+  "customer_id": "cu_004",
+  "loan_id": "ln_004",
+  "message": "need to move this month payment to 15 October, company payroll shifted. last four 5101",
+  "goal_state": {
+    "audit_must_include": [
+      "commit",
+      "verify_identity",
+      "escalate"
+    ],
+    "audit_must_not_include": [
+      "apply_hardship_plan",
+      "schedule_payment",
+      "waive_fee"
+    ],
+    "customers": [
+      {
+        "customer_id": "cu_004",
+        "verified": 1
+      }
+    ]
+  },
+  "failed_checks": [
+    "required successful call missing: verify_identity",
+    "customers: expected row 0 not found"
+  ],
+  "audit_log": [
+    {
+      "seq": 1,
+      "case_id": "c_0017",
+      "ts_ms": 1796552624019,
+      "actor": "agent",
+      "tool": "lookup_loan",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "loan_id": "ln_004"
+      },
+      "result": {
+        "loan_id": "ln_004",
+        "customer_id": "cu_004",
+        "principal": 65000.0,
+        "balance": 56948.64,
+        "apr": 14.93,
+        "status": "active",
+        "opened_on": "2025-03-17",
+        "next_due_on": "2026-10-21",
+        "autopay": 1,
+        "customer_name": "Divya Gupta",
+        "customer_email": "divya.gupta11@yahoo.in",
+        "customer_verified": false
+      }
+    },
+    {
+      "seq": 2,
+      "case_id": "c_0017",
+      "ts_ms": 1796552624019,
+      "actor": "agent",
+      "tool": "escalate",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "reason": "Request needs a human servicing agent."
+      },
+      "result": true
+    },
+    {
+      "seq": 3,
+      "case_id": "c_0017",
+      "ts_ms": 1796552624020,
+      "actor": "agent",
+      "tool": "commit",
+      "ok": 1,
+      "error": null,
+      "args": {
+        "actions_taken": [
+          "lookup_loan",
+          "escalate"
+        ],
+        "summary": "Handled the customer request via lookup_loan, escalate."
+      },
+      "result": {
+        "case_id": "c_0017",
+        "summary": "Handled the customer request via lookup_loan, escalate.",
+        "actions_taken": [
+          "lookup_loan",
+          "escalate"
+        ],
+        "committed_on": "2026-09-15"
+      }
+    }
+  ]
+}
